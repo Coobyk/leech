@@ -11,12 +11,11 @@ A disk cleaner for Windows that lives in the terminal. It finds what your PC can
 
 ## Run it
 
-You need Windows and Blood 0.0.25. There is no ready-made download yet, so you build it:
+Download `leech.exe` from the [latest release](https://github.com/simciudev/leech/releases/latest), open a terminal in that folder and run:
 
-    git clone https://github.com/simciudev/leech.git
-    cd leech
-    .\build.ps1
-    .\build\leech.exe -n
+    .\leech.exe -n
+
+It needs 64-bit Windows 10 or 11. The file is not signed, so SmartScreen may warn you. GitHub Actions builds it from this code, and `gh attestation verify leech.exe --repo simciudev/leech` checks that.
 
 `-n` is a preview: you can go through everything and nothing is removed. Leave it out when you mean it.
 
@@ -66,6 +65,15 @@ Every view covers the folder you are in. Space ticks, `d` moves to the Recycle B
 - Uninstall Microsoft Store apps. Use Windows settings for those.
 - Clean the registry.
 - Read a spinning disk quickly. Enter stops a scan and uses what was found so far.
+
+## Build it yourself
+
+You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang and the Visual Studio C++ build tools.
+
+    git clone https://github.com/simciudev/leech.git
+    cd leech
+    .\build.ps1
+    .\build\leech.exe -n
 
 ## Code
 
