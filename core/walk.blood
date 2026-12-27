@@ -1,0 +1,154 @@
+/// The parallel folder walker. One engine for every command: it reads folders in batches on all
+/// cores, and between batches the caller can draw progress or stop.
+namespace leech.core
+
+pub struct Node {
+    pub parent: u32,
+    pub name: str,
+    /// Bytes and files in this folder and everything under it, once `Walk.finish` has run.
+    pub size: u64,
+    pub files: u64,
+    /// The latest change to any file under it.
+    pub newest: u64,
+}
+
+pub struct FileRef { pub node: u32, pub name: str, pub size: u64, pub written: u64, pub dir_link: bool }
+
+priv struct Task { node: u32, path: str }
+
+pub struct Walk {
+    pub nodes: Vec<Node>,
+    pub files: Vec<FileRef>,
+    pub denied: u64,
+    pub seen_files: u64,
+    pub seen_bytes: u64,
+    /// Bytes per kind of file, [[KINDS]] numbers for each node. Empty unless asked for.
+    pub kinds: Vec<u64>,
+    priv detailed: bool,
+    priv keep_files: bool,
+    priv min_file: u64,
+    priv pending: Vec<Task>,
+    priv batch: u64,
+}
+
+pub const NO_PARENT: u32 = 0xFFFF_FFFF
+
+pub fn Walk.new(keep_files: bool) -> Walk {
+    Walk { nodes: [], files: [], kinds: [], detailed: false, denied: 0, seen_files: 0, seen_bytes: 0, keep_files, min_file: 0, pending: [], batch: 128 }
+}
+
+/// A walk for looking around: it also adds up kinds of files and remembers those of at least `min_file` bytes.
+pub fn Walk.detailed(min_file: u64) -> Walk {
+    let w = Walk.new(true)
+    w.detailed = true
+    w.min_file = min_file
+    w
+}
+
+priv fn Walk.room_for_kinds(mut w: Walk) {
+    if !w.detailed { return }
+    let i: u64 = 0
+    while i < KINDS { w.kinds.push(0); i += 1 }
+}
+
+/// Adds a folder to walk and returns its node.
+pub fn Walk.add_root(mut w: Walk, path: str) -> u32 {
+    let id = w.nodes.len().to_u32()
+    w.nodes.push(Node { parent: NO_PARENT, name: path.clone(), size: 0, files: 0, newest: 0 })
+    w.room_for_kinds()
+    w.pending.push(Task { node: id, path: path.clone() })
+    id
+}
+
+/// Reads one batch of folders. Returns false when there is nothing left.
+pub fn Walk.step(mut w: Walk) -> bool needs { Win, std.tasks.Tasks } {
+    if w.pending.len() == 0 { return false }
+    let batch: Vec<Task> = []
+    while batch.len() < w.batch {
+        try { batch.push(w.pending.pop()?) } catch { std.NotFound { .. } => break }
+    }
+    let started = std.perf.now_ns()
+    let lists = std.tasks.par_map_dynamic<Task, Option<Vec<Entry>>>(batch, 8) { t => list_dir(t.path) }
+    w.batch = next_batch(w.batch, std.perf.now_ns() - started)
+    let i: u64 = 0
+    for listing in move lists {
+        let node = batch[i].node
+        match move listing {
+            .None => { w.denied += 1 }
+            .Some(entries) => {
+                for e in move entries {
+                    if e.dir && !e.link {
+                        let id = w.nodes.len().to_u32()
+                        let path = join(batch[i].path, e.name)
+                        w.nodes.push(Node { parent: node, name: e.name.clone(), size: 0, files: 0, newest: e.written })
+                        w.room_for_kinds()
+                        w.pending.push(Task { node: id, path })
+                    } else {
+                        w.seen_files += 1
+                        w.seen_bytes += e.size
+                        let n = node.to_u64()
+                        w.nodes[n].size += e.size
+                        w.nodes[n].files += 1
+                        if e.written > w.nodes[n].newest { w.nodes[n].newest = e.written }
+                        if w.detailed { w.kinds[n * KINDS + file_kind(e.name)] += e.size }
+                        if w.keep_files && e.size >= w.min_file { w.files.push(FileRef { node, name: e.name.clone(), size: e.size, written: e.written, dir_link: e.dir }) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    w.pending.len() > 0
+}
+
+/// Adds every folder's totals to the folder above it. A child always comes after its parent.
+pub fn Walk.finish(mut w: Walk) {
+    let i = w.nodes.len()
+    while i > 0 {
+        i -= 1
+        let p = w.nodes[i].parent
+        if p != NO_PARENT {
+            let size = w.nodes[i].size
+            let files = w.nodes[i].files
+            let newest = w.nodes[i].newest
+            let at = p.to_u64()
+            w.nodes[at].size += size
+            w.nodes[at].files += files
+            if newest > w.nodes[at].newest { w.nodes[at].newest = newest }
+            if w.detailed {
+                let k: u64 = 0
+                while k < KINDS { w.kinds[at * KINDS + k] += w.kinds[i * KINDS + k]; k += 1 }
+            }
+        }
+    }
+}
+
+pub fn Walk.path_of(w: Walk, id: u32) -> str {
+    let parts: Vec<str> = []
+    let at = id
+    while at != NO_PARENT {
+        parts.push(w.nodes[at.to_u64()].name.clone())
+        at = w.nodes[at.to_u64()].parent
+    }
+    let i = parts.len() - 1
+    let path = parts[i].clone()
+    while i > 0 {
+        i -= 1
+        path = join(path, parts[i])
+    }
+    path
+}
+
+pub fn join(dir: str, name: str) -> str {
+    if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+}
+
+pub fn parent_of(path: str) -> str {
+    let at = std.text.rfind(path, "\\") ?? 0
+    if at < 3 { path[0..std.num.min(3, path.len())].clone() } else { path[0..at].clone() }
+}
+
+pub fn name_of(path: str) -> str {
+    let at = std.text.rfind(path, "\\") ?? 0
+    if at == 0 { path.clone() } else { path[at + 1..].clone() }
+}

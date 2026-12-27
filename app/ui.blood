@@ -1,0 +1,165 @@
+/// The screen: one dark surface, one accent, and the few shapes every view is built from.
+namespace leech
+
+// The whole palette. Red marks what is ticked or about to go, and nothing else.
+priv const BACK: u32 = 0x111111
+priv const ROW: u32 = 0x262626
+priv const TEXT: u32 = 0xECECEA
+priv const SOFT: u32 = 0x9A9A98
+priv const FAINT: u32 = 0x5C5C5A
+priv const BLOOD: u32 = 0xE5484D
+// Only for a note that says something can go without a loss.
+priv const SAFE: u32 = 0x5FAE62
+priv const TRACK: u32 = 0x383838
+
+pub enum Key { None, Up, Down, PageUp, PageDown, Home, End, Left, Right, Enter, Escape, Backspace, Tab, BackTab, Quit, Char { code: u32 } }
+
+pub struct Ui {
+    pub host: terminal.Host,
+    pub screen: terminal.Screen,
+    priv input: Vec<u8>,
+    priv rev: u64,
+    priv more: bool,
+}
+
+pub fn Ui.open() -> Ui needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    Ui { host, screen, input: Vec.filled<u8>(4096, 0), rev: 0, more: false }
+}
+
+/// Gives the terminal back as it was.
+pub fn close(move u: Ui) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Ui { host, .. } = move u
+    let _ = terminal.Host.close(move host)
+}
+
+/// Starts a frame: an empty surface at the terminal's current size.
+pub fn Ui.begin(mut u: Ui) needs { terminal.HostSys, std.os.Libc } {
+    let size = u.host.size()
+    if size.ws_col > 0 && size.ws_row > 0 { u.screen.fit(size.ws_col, size.ws_row) }
+    blank(mut u.screen.grid)
+}
+
+pub fn Ui.show(mut u: Ui) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    u.rev += 1
+    let n = u.screen.present(u.rev)
+    let _ = u.host.show(mut u.screen, n)
+}
+
+/// The next key, waiting at most `wait_ms`. `None` when the time is up or the window changed.
+pub fn Ui.key(mut u: Ui, wait_ms: u64) -> Key needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let deadline = u.host.now() + wait_ms * 1_000_000 + 1
+    while true {
+        let n: i64 = 0
+        if !u.more {
+            n = u.host.read(u.screen.wait_deadline(deadline), mut u.input)
+            if n < 0 { return .Quit }
+            u.screen.keys_from_host(u.host)
+        }
+        u.more = true
+        while true {
+            let ev = u.screen.read_event(u.input[0..n.to_u64()])
+            match ev {
+                .None => { u.more = false; break }
+                .Resize { .. } => { return .None }
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    let k = key_of(code, mods)
+                    if !(k is .None) { return k }
+                }
+                _ => {}
+            }
+        }
+        if u.host.now() >= deadline { return .None }
+    }
+    .None
+}
+
+priv fn key_of(code: u32, mods: u8) -> Key {
+    if (mods & terminal.MOD_CTRL) != 0 { return if code == 'c' || code == 'C' { .Quit } else { .None } }
+    if code == terminal.KEY_UP { .Up } else if code == terminal.KEY_DOWN { .Down }
+    else if code == terminal.KEY_LEFT { .Left } else if code == terminal.KEY_RIGHT { .Right }
+    else if code == terminal.KEY_PAGE_UP { .PageUp } else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+    else if code == terminal.KEY_HOME { .Home } else if code == terminal.KEY_END { .End }
+    else if code == terminal.KEY_ENTER { .Enter } else if code == terminal.KEY_ESCAPE { .Escape }
+    else if code == terminal.KEY_BACKSPACE { .Backspace }
+    else if code == terminal.KEY_TAB { if (mods & terminal.MOD_SHIFT) != 0 { .BackTab } else { .Tab } }
+    else if code >= 32 && code < 0x11_0000 { .Char { code } } else { .None }
+}
+
+// Drawing. Everything below only needs a grid, so tests can look at the result.
+
+pub fn ink(color: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(color), terminal.hex_color(BACK)) }
+pub fn ink_on(color: u32, back: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(color), terminal.hex_color(back)) }
+
+pub fn blank(mut g: terminal.Grid) {
+    terminal.hide_cursor(mut g)
+    fill(mut g, 0, 0, g.cols, g.rows, BACK)
+}
+
+pub fn fill(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, color: u32) {
+    terminal.clear_rect(mut g, terminal.rect(x, y, w, h), ink_on(TEXT, color))
+}
+
+/// Text from outside can hold control characters, so all of it is cleaned first.
+pub fn put(mut g: terminal.Grid, x: u64, y: u64, max: u64, text: str, style: terminal.Style) -> u64 {
+    if y >= g.rows || x >= g.cols || max == 0 { return x }
+    terminal.put_str_fit(mut g, x, y, std.num.min(max, g.cols - x), terminal.sanitize(text), style, .Right)
+}
+
+/// Paths lose their middle, so the drive and the last folder stay readable.
+pub fn put_path(mut g: terminal.Grid, x: u64, y: u64, max: u64, text: str, style: terminal.Style) -> u64 {
+    if y >= g.rows || x >= g.cols || max == 0 { return x }
+    terminal.put_str_fit(mut g, x, y, std.num.min(max, g.cols - x), terminal.sanitize(text), style, .Middle)
+}
+
+/// Text that ends just before column `right`.
+pub fn put_right(mut g: terminal.Grid, right: u64, y: u64, text: str, style: terminal.Style) {
+    let w = text.str_width()
+    if w <= right { let _ = put(mut g, right - w, y, w, text, style) }
+}
+
+/// A thin bar in half cells, on a row of colour `back`. Anything above zero shows.
+pub fn bar(mut g: terminal.Grid, x: u64, y: u64, w: u64, part: u64, whole: u64, color: u32, back: u32) {
+    let halves: u64 = 0
+    if whole > 0 { halves = (std.num.min(part, whole).to_f64() / whole.to_f64() * (w * 2).to_f64()).to_u64() }
+    if halves == 0 && part > 0 && whole > 0 { halves = 1 }
+    let i: u64 = 0
+    while i < w {
+        let on = i * 2 < halves
+        let _ = put(mut g, x + i, y, 1, if i * 2 + 1 == halves { "╸" } else { "━" }, ink_on(if on { color } else { TRACK }, back))
+        i += 1
+    }
+}
+
+/// The left edge of the content, and how wide it is. Wide windows keep a readable column.
+pub fn content(g: terminal.Grid) -> (u64, u64) {
+    let w = std.num.min(if g.cols > 6 { g.cols - 6 } else { g.cols }, 104)
+    (if g.cols > 6 { 3 } else { 0 }, w)
+}
+
+pub fn title(mut g: terminal.Grid, left: str, right: str) {
+    let (x, w) = content(g)
+    let kept = if right.is_empty() { 0 } else { right.str_width() + 2 }
+    let _ = put_path(mut g, x, 1, w - std.num.min(w, kept), left, ink(TEXT))
+    put_right(mut g, x + w, 1, right, ink(SOFT))
+}
+
+pub struct Hint { pub key: str, pub does: str }
+
+/// The keys that work here, on the last line. The ones that don't fit are left out.
+pub fn hints(mut g: terminal.Grid, all: Vec<Hint>) {
+    let (x, w) = content(g)
+    if g.rows < 3 { return }
+    let at = x
+    for h in all {
+        let need = h.key.str_width() + 1 + h.does.str_width()
+        if at + need > x + w { break }
+        at = put(mut g, at, g.rows - 2, need, h.key, ink(TEXT))
+        at = put(mut g, at + 1, g.rows - 2, need, h.does, ink(SOFT)) + 3
+    }
+}
+
+pub fn hint(key: str, does: str) -> Hint { Hint { key: key.clone(), does: does.clone() } }

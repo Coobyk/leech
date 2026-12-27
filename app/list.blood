@@ -1,0 +1,199 @@
+/// The list every command shares: tick what goes, see where it is, then confirm.
+namespace leech
+
+pub struct ListView {
+    pub cursor: u64,
+    pub top: u64,
+    pub find: str,
+    pub finding: bool,
+}
+
+pub fn ListView.new() -> ListView { ListView { cursor: 0, top: 0, find: "", finding: false } }
+
+/// A line of the list: a group's name, a gap, or an item.
+priv enum Line { Group { item: u64 }, Gap, Item { item: u64 } }
+
+/// Items the search lets through, in order.
+pub fn visible(items: Vec<leech.core.Item>, find: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = std.text.lower(find)
+    let i: u64 = 0
+    while i < items.len() {
+        if want.is_empty() || std.text.lower(items[i].label).contains(want) || std.text.lower(items[i].path).contains(want) { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+priv fn lines_of(items: Vec<leech.core.Item>, shown: Vec<u64>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let k: u64 = 0
+    while k < shown.len() {
+        let i = shown[k]
+        if !items[i].group.is_empty() && (k == 0 || items[i].group != items[shown[k - 1]].group) {
+            if k > 0 { out.push(.Gap) }
+            out.push(.Group { item: i })
+        }
+        out.push(.Item { item: i })
+        k += 1
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Total { pub size: u64 = 0, pub count: u64 = 0, pub admin: u64 = 0, pub binned: u64 = 0 }
+
+pub fn ticked_total(items: Vec<leech.core.Item>) -> Total {
+    let t = Total {}
+    for it in items {
+        if it.ticked {
+            t.size += it.size
+            t.count += 1
+            if it.act is .System { .. } { t.admin += 1 }
+            if it.act == leech.core.Act.Recycle { t.binned += 1 }
+        }
+    }
+    t
+}
+
+pub fn draw_list(mut g: terminal.Grid, mut v: ListView, name: str, items: Vec<leech.core.Item>, about: str, now: u64) {
+    let total = ticked_total(items)
+    let all: u64 = 0
+    for it in items { all += it.size }
+    title(mut g, name, "")
+    let (x, w) = content(g)
+    let right = x + w
+    let sum = leech.core.size_text(total.size)
+    let rest = " of ${leech.core.size_text(all)}"
+    put_right(mut g, right, 1, rest, ink(SOFT))
+    put_right(mut g, right - std.num.min(right, rest.str_width()), 1, sum, ink(if total.size > 0 { BLOOD } else { SOFT }))
+    let _ = put(mut g, x, 2, w, about, ink(SOFT))
+
+    let shown = visible(items, v.find)
+    if shown.len() > 0 && v.cursor >= shown.len() { v.cursor = shown.len() - 1 }
+    let lines = lines_of(items, shown)
+    let first: u64 = 4
+    // Below the list: a gap, two lines about the selected item, a gap, and the keys.
+    let room = if g.rows > first + 6 { g.rows - first - 6 } else { 1 }
+
+    // Keep the selected line, and the group name right above it, in view.
+    let at: u64 = 0
+    let k: u64 = 0
+    let seen: u64 = 0
+    while k < lines.len() {
+        if lines[k] is .Item { .. } {
+            if seen == v.cursor { at = k }
+            seen += 1
+        }
+        k += 1
+    }
+    let above = if at > 0 && (lines[at - 1] is .Group { .. }) { at - 1 } else { at }
+    if above < v.top { v.top = above }
+    if at >= v.top + room { v.top = at + 1 - room }
+    if lines.len() <= room { v.top = 0 } else if v.top + room > lines.len() { v.top = lines.len() - room }
+
+    let row: u64 = 0
+    while row < room && v.top + row < lines.len() {
+        let y = first + row
+        match lines[v.top + row] {
+            .Gap => {}
+            .Group { item } => { let _ = put_path(mut g, x, y, w, items[item].group, ink(SOFT)) }
+            .Item { item } => draw_item(mut g, x, y, w, items[item], v.top + row == at && shown.len() > 0, now),
+        }
+        row += 1
+    }
+    if shown.len() == 0 { let _ = put(mut g, x, first, w, "Nothing matches \"${v.find}\".", ink(SOFT)) }
+
+    if g.rows > 10 && shown.len() > 0 {
+        let it = items[shown[v.cursor]]
+        let _ = put_path(mut g, x, g.rows - 5, w, it.path, ink(SOFT))
+        let more = if it.shared { "Shares files with other folders, so it can free less. ${it.note}" } else { it.note.clone() }
+        let _ = put(mut g, x, g.rows - 4, w, more, ink(SOFT))
+    }
+    if v.finding {
+        let end = put(mut g, x, g.rows - 2, w, "Find: ${v.find}", ink(TEXT))
+        terminal.set_cursor(mut g, end, g.rows - 2, true)
+    } else {
+        hints(mut g, [hint("space", "tick"), hint("a", "all"), hint("n", "none"), hint("g", "group"), hint("/", "find"), hint("enter", "continue"), hint("esc", "back")])
+    }
+}
+
+priv fn draw_item(mut g: terminal.Grid, x: u64, y: u64, w: u64, it: leech.core.Item, selected: bool, now: u64) {
+    let back = if selected { ROW } else { BACK }
+    if selected { fill(mut g, x - std.num.min(x, 1), y, w + 2, 1, back) }
+    let _ = put(mut g, x, y, 1, if it.ticked { "■" } else { "□" }, ink_on(if it.ticked { BLOOD } else { FAINT }, back))
+    let color = if it.ticked || selected { TEXT } else { SOFT }
+    // Name, then size and age in fixed columns at the right.
+    let sizes: u64 = 20
+    if w > sizes + 8 {
+        let _ = put(mut g, x + 3, y, w - sizes - 4, it.label, ink_on(color, back))
+        let size = if !it.size_known { "?" } else if it.shared { "up to ${leech.core.size_text(it.size)}" } else { leech.core.size_text(it.size) }
+        put_right(mut g, x + w - 8, y, size, ink_on(color, back))
+        if it.newest > 0 { put_right(mut g, x + w, y, leech.core.age_text(it.newest, now), ink_on(SOFT, back)) }
+    } else {
+        let _ = put(mut g, x + 3, y, w, it.label, ink_on(color, back))
+    }
+}
+
+pub enum ListEnd { Continue, Back, Quit }
+
+/// Runs the list until the user moves on.
+pub fn run_list(mut u: Ui, name: str, mut items: Vec<leech.core.Item>, about: str) -> ListEnd needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win } {
+    let v = ListView.new()
+    let now = leech.core.now_ticks()
+    while true {
+        u.begin()
+        draw_list(mut u.screen.grid, mut v, name, items, about, now)
+        u.show()
+        let k = u.key(60_000)
+        if k is .Quit { return .Quit }
+        if v.finding { find_key(mut v, k) }
+        else if list_key(mut v, mut items, k) is .Some(end) { return end }
+    }
+    .Back
+}
+
+priv fn find_key(mut v: ListView, k: Key) {
+    match k {
+        .Escape => { v.find = ""; v.finding = false }
+        .Enter => { v.finding = false }
+        .Backspace => {
+            if v.find.len() > 0 { v.find = v.find[0..v.find.floor_char_boundary(v.find.len() - 1)].clone() }
+        }
+        .Char { code } => { if std.text.Char.check(code) is .Some(c) { v.find.push_char(c) }
+            v.cursor = 0 }
+        _ => {}
+    }
+}
+
+pub fn list_key(mut v: ListView, mut items: Vec<leech.core.Item>, k: Key) -> Option<ListEnd> {
+    let shown = visible(items, v.find)
+    let last = if shown.len() > 0 { shown.len() - 1 } else { 0 }
+    match k {
+        .Up => { if v.cursor > 0 { v.cursor -= 1 } }
+        .Down => { v.cursor = std.num.min(v.cursor + 1, last) }
+        .PageUp => { v.cursor = v.cursor - std.num.min(v.cursor, 10) }
+        .PageDown => { v.cursor = std.num.min(v.cursor + 10, last) }
+        .Home => { v.cursor = 0 }
+        .End => { v.cursor = last }
+        .Enter => { if ticked_total(items).count > 0 { return .Some(.Continue) } }
+        .Escape => { if v.find.is_empty() { return .Some(.Back) } else { v.find = "" } }
+        .Char { code } => {
+            if code == ' ' && shown.len() > 0 { items[shown[v.cursor]].ticked = !items[shown[v.cursor]].ticked }
+            else if code == 'k' { if v.cursor > 0 { v.cursor -= 1 } }
+            else if code == 'j' { v.cursor = std.num.min(v.cursor + 1, last) }
+            // "All" leaves out what only an administrator can do: that is asked for one by one.
+            else if code == 'a' { for i in shown { if !(items[i].act is .System { .. }) { items[i].ticked = true } } }
+            else if code == 'n' { for i in shown { items[i].ticked = false } }
+            else if code == 'g' && shown.len() > 0 {
+                let group = items[shown[v.cursor]].group.clone()
+                let to = !items[shown[v.cursor]].ticked
+                for i in shown { if items[i].group == group { items[i].ticked = to } }
+            }
+            else if code == '/' { v.finding = true }
+            else if code == 'q' { return .Some(.Back) }
+        }
+        _ => {}
+    }
+    .None
+}

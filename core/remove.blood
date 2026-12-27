@@ -1,0 +1,124 @@
+/// Taking things away. Nothing is removed by its path alone: each file is opened, the open file is
+/// checked to be the one that was shown, and that same open file is what gets deleted.
+namespace leech.core
+
+@derive(Copy)
+pub struct Removed { pub bytes: u64 = 0, pub files: u64 = 0, pub kept: u64 = 0 }
+
+pub fn Removed.add(mut a: Removed, b: Removed) {
+    a.bytes += b.bytes
+    a.files += b.files
+    a.kept += b.kept
+}
+
+/// One path of an item, and which file or folder it was when it was listed.
+pub struct Part { pub path: str, pub ident: Ident, pub size: u64 }
+
+/// Lists a path for removal, unless it is refused, missing, a link, or reached through one.
+pub fn part_of(p: Places, path: str, size: u64) -> Option<Part> needs { Win } {
+    if refusal(p, path) is .Some(_) { return .None }
+    let .Some(real) = resolve(path) else { return .None }
+    if !same_path(real, path) { return .None }
+    let .Some(ident) = ident_of(path) else { return .None }
+    .Some(Part { path: path.clone(), ident, size })
+}
+
+/// Deletes one file, link or empty folder. `want` is what it must be, when that is known.
+priv fn delete_one(path: str, want: Option<Ident>) -> Option<u64> needs { Win } {
+    // DELETE and read attributes.
+    let h = Win.create_file(wide_path(path), 0x1_0080, SHARE_ALL, 0, OPEN_EXISTING, OPEN_AS_IS, 0)
+    if h == INVALID_HANDLE { return .None }
+    let gone = delete_open(h, path, want)
+    let _ = Win.close_handle(h)
+    gone
+}
+
+priv fn delete_open(h: u64, path: str, want: Option<Ident>) -> Option<u64> needs { Win } {
+    let info = HandleInfo {}
+    if Win.handle_info(h, mut info) == 0 { return .None }
+    if want is .Some(w) { if w != info.ident() { return .None } }
+    // A folder swapped for a link on the way here would show up as a different real path.
+    let .Some(real) = real_path(h) else { return .None }
+    if !same_path(real, path) { return .None }
+    // Delete now, even if it is read-only (FileDispositionInfoEx).
+    let flags: Vec<u32> = [0x13]
+    let ok = Win.set_info(h, 21, mut flags, 4)
+    if ok == 0 {
+        // FAT and exFAT only know the older request.
+        let old: Vec<u32> = [1]
+        ok = Win.set_info(h, 4, mut old, 1)
+    }
+    if ok == 0 { return .None }
+    // A file with other names keeps its bytes until the last one goes.
+    if info.links > 1 || (info.attrs & ATTR_DIRECTORY) != 0 { .Some(0) }
+    else { .Some((info.size_high.to_u64() << 32) | info.size_low.to_u64()) }
+}
+
+/// Removes one listed path for good, everything in it included. What is in use stays.
+pub fn remove_part(p: Places, part: Part) -> Removed needs { Win, std.tasks.Tasks } {
+    if refusal(p, part.path) is .Some(_) { return Removed { kept: 1 } }
+    if ident_of(part.path) is .Some(now) {
+        if now != part.ident { return Removed { kept: 1 } }
+    } else { return Removed { kept: 1 } }
+
+    remove_tree(part.path, part.ident)
+}
+
+/// The removal itself. Its callers decide what may go: [[remove_part]] or a fixed administrator job.
+priv fn remove_tree(path: str, ident: Ident) -> Removed needs { Win, std.tasks.Tasks } {
+    let out = Removed {}
+    if !is_dir(path) {
+        return if delete_one(path, .Some(ident)) is .Some(n) { Removed { bytes: n, files: 1 } } else { Removed { kept: 1 } }
+    }
+
+    let w = Walk.new(true)
+    let _ = w.add_root(path)
+    while w.step() {}
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        paths.push(if w.nodes[i].parent == NO_PARENT { path.clone() } else { join(paths[w.nodes[i].parent.to_u64()], w.nodes[i].name) })
+        i += 1
+    }
+    let files = [join(paths[f.node.to_u64()], f.name) for f in w.files]
+    let gone = std.tasks.par_map_dynamic<str, Option<u64>>(files, 16) { file => delete_one(file, .None) }
+    for g in gone {
+        match g {
+            .Some(n) => { out.bytes += n; out.files += 1 }
+            .None => { out.kept += 1 }
+        }
+    }
+    // Children always come after their parent, so backwards is deepest first.
+    i = paths.len()
+    while i > 0 {
+        i -= 1
+        let want = if i == 0 { Option.Some(ident) } else { Option<Ident>.None }
+        let _ = delete_one(paths[i], want)
+    }
+    out
+}
+
+/// Moves one listed path to the Recycle Bin. Windows asks first if it is too big for the bin.
+pub fn recycle_part(p: Places, part: Part) -> Removed needs { Win } {
+    if refusal(p, part.path) is .Some(_) { return Removed { kept: 1 } }
+    let .Some(now) = ident_of(part.path) else { return Removed { kept: 1 } }
+    if now != part.ident { return Removed { kept: 1 } }
+    let .Some(real) = resolve(part.path) else { return Removed { kept: 1 } }
+    if !same_path(real, part.path) { return Removed { kept: 1 } }
+    let from = wide(part.path)
+    // The list of paths ends with a second NUL.
+    from.push(0)
+    let op = ShellFileOp { what: 3, from_path: address_of(mut from), flags: 0x4454 }
+    let code = Win.shell_file_op(mut op)
+    keep_alive(from)
+    if code != 0 || op.aborted != 0 || exists(part.path) { Removed { kept: 1 } } else { Removed { bytes: part.size, files: 1 } }
+}
+
+/// Bytes and items in the Recycle Bins of every drive.
+pub fn bin_size() -> (u64, u64) needs { Win } {
+    let info = BinInfo {}
+    if Win.bin_query(0, mut info) != 0 { return (0, 0) }
+    (std.num.max(info.bytes, 0).to_u64(), std.num.max(info.items, 0).to_u64())
+}
+
+pub fn empty_bin() -> bool needs { Win } { Win.bin_empty(0, 0, 7) == 0 }

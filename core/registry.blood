@@ -1,0 +1,56 @@
+/// Reading the registry. Leech never writes to it.
+namespace leech.core
+
+pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+pub const HKLM: u64 = 0xFFFF_FFFF_8000_0002
+priv const KEY_READ: u32 = 0x2_0019
+pub const VIEW_64: u32 = 0x100
+pub const VIEW_32: u32 = 0x200
+
+priv fn read_text(key: u64, name: str) -> Option<str> needs { Win } {
+    let buf: Vec<u16> = Vec.filled<u16>(4096, 0)
+    let bytes: u32 = 8192
+    // Text only; Windows fills in %VARIABLES% itself.
+    if Win.reg_get(key, 0, wide(name), 0x2, 0, mut buf, mut bytes) != 0 { return .None }
+    let text = units_to_str(buf)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn read_number(key: u64, name: str) -> Option<u64> needs { Win } {
+    let buf: Vec<u16> = [0, 0]
+    let bytes: u32 = 4
+    if Win.reg_get(key, 0, wide(name), 0x10, 0, mut buf, mut bytes) != 0 { return .None }
+    .Some(buf[0].to_u64() | (buf[1].to_u64() << 16))
+}
+
+priv fn open_key(root: u64, path: str, view_flag: u32) -> Option<u64> needs { Win } {
+    let key: u64 = 0
+    if Win.reg_open(root, wide(path), 0, KEY_READ | view_flag, mut key) != 0 { .None } else { .Some(key) }
+}
+
+pub fn reg_text(root: u64, path: str, name: str) -> Option<str> needs { Win } {
+    let .Some(key) = open_key(root, path, VIEW_64) else { return .None }
+    let found = read_text(key, name)
+    let _ = Win.reg_close(key)
+    found
+}
+
+pub fn reg_key_exists(root: u64, path: str, view_flag: u32) -> bool needs { Win } {
+    if open_key(root, path, view_flag) is .Some(key) {
+        let _ = Win.reg_close(key)
+        true
+    } else { false }
+}
+
+priv fn sub_keys(key: u64) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let i: u32 = 0
+    while true {
+        let buf: Vec<u16> = Vec.filled<u16>(260, 0)
+        let len: u32 = 260
+        if Win.reg_enum(key, i, mut buf, mut len, 0, 0, 0, 0) != 0 { break }
+        out.push(units_to_str(buf))
+        i += 1
+    }
+    out
+}

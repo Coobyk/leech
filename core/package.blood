@@ -1,0 +1,19 @@
+/// The engine: Win32 calls, scanning, rules, safety checks and removal. It never draws anything,
+/// so a window can use it exactly as the terminal app does.
+Package {
+    name: "leech.core"
+    ffi: Ffi {
+        symbols: [
+            "FindFirstFileExW", "FindNextFileW", "FindClose", "GetLastError", "CreateFileW", "CloseHandle",
+            "GetFileInformationByHandle", "SetFileInformationByHandle", "GetFinalPathNameByHandleW",
+            "GetFileAttributesW", "GetDiskFreeSpaceExW", "GetLogicalDrives", "GetDriveTypeW",
+            "GlobalMemoryStatusEx", "GetSystemTimes", "GetSystemPowerStatus", "GetTickCount64",
+            "GetSystemTimeAsFileTime", "FileTimeToSystemTime", "FileTimeToLocalFileTime",
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess",
+            "K32GetProcessMemoryInfo", "RegOpenKeyExW", "RegCloseKey", "RegEnumKeyExW", "RegGetValueW",
+            "SHFileOperationW", "SHQueryRecycleBinW", "SHEmptyRecycleBinW", "ShellExecuteExW",
+            "WaitForSingleObject", "GetExitCodeProcess", "GetModuleFileNameW", "GetSystemDirectoryW", "lstrcatW", "Sleep", "ReadFile",
+        ]
+        windows: Link { libs: ["advapi32", "shell32"] }
+    }
+}

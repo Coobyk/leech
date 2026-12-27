@@ -1,0 +1,110 @@
+/// The jobs that need an administrator. They are a closed list: the elevated program is told only
+/// their numbers, never a path. Where Windows has its own tool for a job, that tool does it.
+namespace leech.core
+
+pub const JOB_TEMP: u32 = 1
+pub const JOB_UPDATES: u32 = 2
+pub const JOB_DELIVERY: u32 = 3
+pub const JOB_COMPONENTS: u32 = 4
+pub const JOB_OLD_WINDOWS: u32 = 5
+pub const JOB_REPORTS: u32 = 6
+
+priv struct Job { job: u32, label: str, path: str, note: str }
+
+priv fn jobs(windows: str) -> Vec<Job> {
+    let drive = windows[0..3].clone()
+    [
+        Job { job: JOB_TEMP, label: "Windows temporary files", path: "$windows\\Temp", note: "Only what nothing has changed for 2 days." },
+        Job { job: JOB_UPDATES, label: "Downloaded Windows updates", path: "$windows\\SoftwareDistribution\\Download", note: "Windows downloads again what it still needs." },
+        Job { job: JOB_DELIVERY, label: "Delivery Optimization files", path: "Cleared with Delete-DeliveryOptimizationCache", note: "Update pieces kept to share with other PCs." },
+        Job { job: JOB_COMPONENTS, label: "Replaced Windows components", path: "Cleared with DISM", note: "Takes a few minutes. Updates already replaced can't be uninstalled afterwards." },
+        Job { job: JOB_OLD_WINDOWS, label: "Previous Windows version", path: "${drive}Windows.old", note: "You can't go back to that version afterwards." },
+        Job { job: JOB_REPORTS, label: "System crash dumps and reports", path: "$windows\\Minidump", note: "Keep them if someone is helping you with a crash." },
+    ]
+}
+
+pub fn job_label(job: u32) -> Option<str> {
+    for j in jobs("C:\\Windows") { if j.job == job { return .Some(j.label.clone()) } }
+    .None
+}
+
+priv fn system_items(p: Places) -> Vec<Item> needs { Win } {
+    let out: Vec<Item> = []
+    for j in jobs(p.windows) {
+        if j.job == JOB_OLD_WINDOWS && !is_dir(j.path) { continue }
+        let it = Item.new(G_ADMIN, j.label, j.path, .System { job: j.job })
+        it.size_known = false
+        it.ticked = false
+        it.note = j.note.clone()
+        out.push(it)
+    }
+    out
+}
+
+priv fn windows_dir() -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled<u16>(1024, 0)
+    let _ = Win.system_dir(mut buf, 1024)
+    let system = units_to_str(buf)
+    // C:\Windows\System32
+    system[0..std.text.rfind(system, "\\") ?? system.len()].clone()
+}
+
+/// Runs one job. Called only in the elevated program.
+pub fn run_job(job: u32) -> bool needs { Win, std.tasks.Tasks, std.sys.Process } {
+    let windows = windows_dir()
+    let drive = windows[0..3].clone()
+    let tool = "$windows\\System32"
+    match job {
+        1 => { clear_folder("$windows\\Temp", 2); true }
+        2 => {
+            // The update service holds its downloads open. It starts again by itself when needed.
+            let _ = run_tool("$tool\\net.exe", ["stop", "wuauserv"])
+            clear_folder("$windows\\SoftwareDistribution\\Download", 0)
+            let _ = run_tool("$tool\\net.exe", ["start", "wuauserv"])
+            true
+        }
+        3 => run_tool("$tool\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Delete-DeliveryOptimizationCache -Force"]),
+        4 => run_tool("$tool\\Dism.exe", ["/Online", "/Cleanup-Image", "/StartComponentCleanup"]),
+        5 => {
+            // Disk Cleanup knows how to take ownership of an old Windows. It reads what to do from here.
+            let key = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VolumeCaches\\Previous Installations"
+            let set = run_tool("$tool\\reg.exe", ["add", key.clone(), "/v", "StateFlags0517", "/t", "REG_DWORD", "/d", "2", "/f"])
+            let done = set && run_tool("$tool\\cleanmgr.exe", ["/sagerun:517"])
+            let _ = run_tool("$tool\\reg.exe", ["delete", key, "/v", "StateFlags0517", "/f"])
+            done && !is_dir("${drive}Windows.old")
+        }
+        6 => {
+            clear_folder("$windows\\Minidump", 0)
+            clear_folder("${drive}ProgramData\\Microsoft\\Windows\\WER\\ReportArchive", 0)
+            clear_folder("${drive}ProgramData\\Microsoft\\Windows\\WER\\ReportQueue", 0)
+            let dump = "$windows\\MEMORY.DMP"
+            if ident_of(dump) is .Some(id) { let _ = delete_one(dump, .Some(id)) }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Empties a folder and keeps the folder. `remove_tree` checks where every opened file really is, so
+/// a link planted in a folder anyone can write to leads nowhere.
+priv fn clear_folder(dir: str, quiet_days: u64) needs { Win, std.tasks.Tasks } {
+    let now = now_ticks()
+    let .Some(real) = resolve(dir) else { return }
+    if !same_path(real, dir) { return }
+    let .Some(entries) = list_dir(dir) else { return }
+    for e in entries {
+        if quiet_days > 0 && is_recent(e.written, now, quiet_days) { continue }
+        let path = join(dir, e.name)
+        if ident_of(path) is .Some(id) {
+            if e.dir && !e.link { let _ = remove_tree(path, id) } else { let _ = delete_one(path, .Some(id)) }
+        }
+    }
+}
+
+priv fn run_tool(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false }
+}

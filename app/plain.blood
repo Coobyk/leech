@@ -1,0 +1,67 @@
+/// Plain text for scripts and pipes. Nothing here can remove anything.
+namespace leech
+
+pub fn plain(app: App, command: str, start: Option<str>, roots: Vec<str>) -> str needs { leech.core.Win, std.tasks.Tasks } {
+    match command {
+        "clean" => plain_scan(app, .Clean, roots),
+        "purge" => plain_scan(app, .Purge, roots),
+        "installers" => plain_scan(app, .Installers, roots),
+        "uninstall" => plain_apps(),
+        "analyze" => if start is .Some(s) { plain_folder(s) } else { "Say which folder: leech analyze C:\\\n" },
+        "status" => plain_status(),
+        _ => HELP.clone(),
+    }
+}
+
+priv fn cell(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+pub fn plain_scan(app: App, mode: leech.core.Mode, roots: Vec<str>) -> str needs { leech.core.Win, std.tasks.Tasks } {
+    let s = leech.core.Scan.start(mode, app.places, roots)
+    while s.step(app.places) {}
+    let out = ""
+    let group = ""
+    for it in s.items {
+        if it.group != group {
+            group = it.group.clone()
+            out.push("\n$group\n")
+        }
+        let size = if it.size_known { leech.core.size_text(it.size) } else { "?" }
+        out.push("  ${if it.ticked { "[x]" } else { "[ ]" }} ${cell(size, 8)}  ${it.label}  (${it.path})\n")
+    }
+    let t = ticked_total(s.items)
+    out.push("\n${leech.core.size_text(t.size)} ticked in ${leech.core.count_text(t.count, "item", "items")}. This is only a list: nothing was removed.\n")
+    let about = about_scan(s)
+    if !about.is_empty() { out.push("$about\n") }
+    out
+}
+
+priv fn plain_apps() -> str needs { leech.core.Win } {
+    let out = ""
+    for a in leech.core.installed_apps() {
+        out.push("${cell(if a.size > 0 { leech.core.size_text(a.size) } else { "?" }, 8)}  ${a.name}${if a.version.is_empty() { "" } else { "  ${a.version}" }}\n")
+    }
+    out
+}
+
+priv fn plain_folder(path: str) -> str needs { leech.core.Win, std.tasks.Tasks } {
+    let w = leech.core.Walk.new(false)
+    let _ = w.add_root(path)
+    while w.step() {}
+    w.finish()
+    let out = "${cell(leech.core.size_text(w.nodes[0].size), 8)}  $path\n"
+    for r in rows_of(w, 0) { out.push("${cell(leech.core.size_text(r.size), 8)}  ${r.name}${if r.dir { "\\" } else { "" }}\n") }
+    out
+}
+
+priv fn plain_status() -> str needs { leech.core.Win, std.tasks.Tasks } {
+    let before = leech.core.cpu_mark()
+    leech.core.Win.sleep(500)
+    let s = leech.core.sample(before, leech.core.cpu_mark())
+    let out = "${verdict(s)}\nprocessor ${s.cpu}%\nmemory ${leech.core.size_text(s.memory_used)} of ${leech.core.size_text(s.memory_total)}\n"
+    for d in s.drives { out.push("drive ${d.name} ${leech.core.size_text(d.free)} free of ${leech.core.size_text(d.total)}\n") }
+    out
+}

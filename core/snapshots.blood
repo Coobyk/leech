@@ -1,0 +1,108 @@
+/// Folder sizes from earlier scans, so a new one can say what grew. At most one a day for each place.
+namespace leech.core
+
+pub struct Snapshot { pub when: u64, pub sizes: std.Map<str, u64> }
+
+priv const SNAP_SMALLEST: u64 = 1_048_576
+priv const SNAPS_KEPT: u64 = 12
+priv const GREW_AT_LEAST: u64 = 10_485_760
+
+priv fn snap_dir(own: str) -> str { join(own, "scans") }
+
+/// The start of the file names for one place. Its full path is on the first line of each file.
+priv fn snap_key(root: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(std.text.lower(root)) {
+        if out.len() >= 80 { break }
+        out.push_byte(if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { b } else { '_' })
+    }
+    "$out-"
+}
+
+priv fn snaps(own: str, root: str) -> Vec<u64> needs { Win } {
+    let key = snap_key(root)
+    let out: Vec<u64> = []
+    for e in list_dir(snap_dir(own)) ?? [] {
+        if e.name.starts_with(key) && e.name.ends_with(".txt") {
+            let when = std.num.parse_u64(e.name[key.len()..e.name.len() - 4].clone()) ?? 0
+            if when > 0 { out.push(when) }
+        }
+    }
+    out.sort_by { (a: u64, b: u64) -> Ordering => a.cmp(b) }
+    out
+}
+
+/// The last scan from an earlier day, or today's first one when there is no other.
+pub fn last_snapshot(own: str, root: str, now: u64) -> Option<Snapshot> needs { Win, std.sys.Fs } {
+    let all = snaps(own, root)
+    if all.len() == 0 { return .None }
+    let when = all[all.len() - 1]
+    for t in all { if t / TICKS_PER_DAY < now / TICKS_PER_DAY { when = t } }
+    let text = std.sys.Fs.read_text(join(snap_dir(own), "${snap_key(root)}$when.txt")) ?? ""
+    let sizes = std.Map.new<str, u64>()
+    let first = true
+    for line in text.lines() {
+        if first {
+            if line != root { return .None }
+            first = false
+            continue
+        }
+        let tab = line.find("\t") ?? 0
+        if tab == 0 { continue }
+        let _ = sizes.put(line[tab + 1..].clone(), std.num.parse_u64(line[0..tab].clone()) ?? 0)
+    }
+    if first { .None } else { .Some(Snapshot { when, sizes }) }
+}
+
+/// Keeps this scan for later. The first one of a day stays; old ones beyond twelve go.
+pub fn save_snapshot(own: str, root: str, w: Walk, now: u64) needs { Win, std.sys.Fs } {
+    let all = snaps(own, root)
+    for t in all { if t / TICKS_PER_DAY == now / TICKS_PER_DAY { return } }
+    let text = "$root\n"
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        if w.nodes[i].size >= SNAP_SMALLEST { text.push("${w.nodes[i].size}\t${w.path_of(i.to_u32())}\n") }
+        i += 1
+    }
+    // Without its file, a scan is only missing from later comparisons.
+    try {
+        std.sys.Fs.make_dir_all(snap_dir(own))?
+        std.sys.write_text(join(snap_dir(own), "${snap_key(root)}$now.txt"), text)?
+    } catch { std.sys.IoError { .. } => { return } }
+    let extra = if all.len() + 1 > SNAPS_KEPT { all.len() + 1 - SNAPS_KEPT } else { 0 }
+    for t in all[0..extra] { let _ = delete_one(join(snap_dir(own), "${snap_key(root)}$t.txt"), .None) }
+}
+
+/// Folders that grew by at least 10 MB, most first. One that grew only because of a single
+/// folder in it is left out, so each growth shows where it happened.
+pub fn grown(w: Walk, node: u32, before: Snapshot) -> Vec<Found> {
+    let inside = scope_of(w, node)
+    let more: Vec<u64> = []
+    let inner: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        let by: u64 = 0
+        if inside[i] && w.nodes[i].size >= GREW_AT_LEAST {
+            let was = before.sizes.lookup_str(w.path_of(i.to_u32())) ?? 0
+            by = w.nodes[i].size - std.num.min(was, w.nodes[i].size)
+        }
+        more.push(by)
+        inner.push(0)
+        let up = w.nodes[i].parent
+        if up != NO_PARENT && by > inner[up.to_u64()] { inner[up.to_u64()] = by }
+        i += 1
+    }
+    let out: Vec<Found> = []
+    i = 0
+    while i < w.nodes.len() {
+        if more[i] >= GREW_AT_LEAST && inner[i] * 10 < more[i] * 8 {
+            let f = found_dir(w, i)
+            f.grew = more[i]
+            f.fixed = i == node.to_u64()
+            out.push(f)
+        }
+        i += 1
+    }
+    out.sort_by { (a: Found, b: Found) -> Ordering => b.grew.cmp(a.grew) }
+    out
+}

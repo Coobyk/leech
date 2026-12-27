@@ -1,0 +1,76 @@
+/// `leech uninstall`: runs each program's own uninstaller, then shows what it left.
+namespace leech
+
+pub fn app_items(apps: Vec<leech.core.App>) -> Vec<leech.core.Item> {
+    let out: Vec<leech.core.Item> = []
+    for a in apps {
+        let it = leech.core.Item.new("", a.name, if a.location.is_empty() { a.command } else { a.location }, .Delete)
+        it.size = a.size
+        it.size_known = a.size > 0
+        it.ticked = false
+        it.note = if a.publisher.is_empty() { a.version.clone() } else if a.version.is_empty() { a.publisher.clone() } else { "${a.publisher}, version ${a.version}" }
+        out.push(it)
+    }
+    out
+}
+
+pub fn uninstall_command(mut u: Ui, app: App) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let name = "Uninstall"
+    let apps = leech.core.installed_apps()
+    apps.sort_by { (a: leech.core.App, b: leech.core.App) -> Ordering => b.size.cmp(a.size) }
+    let items = app_items(apps)
+    while true {
+        match run_list(mut u, name, mut items, "Each program's own uninstaller runs first. Then you see what it left.") {
+            .Quit => { return .Exit }
+            .Back => { return .Menu }
+            .Continue => {}
+        }
+        let names = [it.label.clone() for it in items if it.ticked]
+        match ask(mut u, name, "Uninstall ${leech.core.count_text(names.len(), "program", "programs")}?", ["${std.text.join(names, ", ")}."], if app.dry { "preview" } else { "uninstall" }) {
+            .Quit => { return .Exit }
+            .Back => {}
+            .Continue => { break }
+        }
+    }
+    let left: Vec<leech.core.Item> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if !items[i].ticked { i += 1; continue }
+        let a = apps[i].clone()
+        i += 1
+        if app.dry {
+            let line = a.uninstaller()
+            if message(mut u, name, "Preview: ${a.name}", ["Would run: ${line.program} ${line.args}"], "next") { return .Exit }
+            continue
+        }
+        u.begin()
+        draw_working(mut u.screen.grid, name, "Uninstalling ${a.name}", "Follow its own window. Leech waits here.", 0, 0)
+        u.show()
+        let ran = leech.core.launch(a.uninstaller(), false)
+        if ran is .None {
+            if message(mut u, name, "${a.name} didn't start its uninstaller.", ["Windows refused it, or you said no. Nothing was removed."], "next") { return .Exit }
+            continue
+        }
+        // Many uninstallers hand over to a second program and end at once, so watch Windows' list.
+        while a.is_installed() {
+            u.begin()
+            draw_working(mut u.screen.grid, name, "Waiting for ${a.name} to finish", "It is still in Windows' list of programs.", 0, 0)
+            hints(mut u.screen.grid, [hint("esc", "skip it")])
+            u.show()
+            let k = u.key(700)
+            if k is .Quit { return .Exit }
+            if k is .Escape { break }
+        }
+        if a.is_installed() { continue }
+        leech.core.log_removed(app.places.own, "uninstall", "uninstalled", 0, a.name)
+        for it in move leech.core.leftovers_of(app.places, a, leech.core.installed_apps()) { left.push(it) }
+    }
+    if app.dry { return .Menu }
+    if left.len() == 0 {
+        return if message(mut u, name, "Done.", ["No leftovers were found."], "back to the menu") { .Exit } else { .Menu }
+    }
+    leech.core.measure(mut left)
+    choose_and_remove(mut u, app, "Leftovers", "uninstall", mut left, "All of it goes to the Recycle Bin.")
+}

@@ -1,0 +1,4 @@
+/// Leech: a disk cleaner for Windows. `core` finds and removes, `app` is the terminal interface.
+Workspace {
+    members: ["core", "app"]
+}

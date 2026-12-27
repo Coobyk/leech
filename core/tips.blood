@@ -1,0 +1,47 @@
+/// Space only Windows' own settings can give back. Leech explains these and opens the right page.
+namespace leech.core
+
+pub struct Tip {
+    pub title: str,
+    /// 0 when it can't be measured from here.
+    pub size: u64,
+    pub about: str,
+    pub how: str,
+    /// What enter opens, or empty.
+    pub page: str,
+}
+
+pub fn tips(w: Walk, p: Places) -> Vec<Tip> needs { Win } {
+    let out: Vec<Tip> = []
+    let root = w.path_of(0)
+    let drive = root[0..std.num.min(3, root.len())].clone()
+    for e in list_dir(drive) ?? [] {
+        if std.text.eq_ignore_ascii_case(e.name, "hiberfil.sys") {
+            out.push(Tip { title: "Hibernation file", size: e.size, about: "Turning hibernation off removes it. Fast Startup goes too.", how: "In an administrator terminal: powercfg /h off    To undo: powercfg /h on", page: "" })
+        } else if std.text.eq_ignore_ascii_case(e.name, "pagefile.sys") {
+            out.push(Tip { title: "Page file", size: e.size, about: "Leave this one. Windows sizes it, and programs can crash without it.", how: "", page: "" })
+        } else if e.dir && std.text.eq_ignore_ascii_case(e.name, "Windows.old") {
+            let size: u64 = 0
+            for n in w.nodes { if n.parent == 0 && n.name == e.name { size = n.size } }
+            out.push(Tip { title: "The Windows before your last upgrade", size, about: "Once it is gone you can't go back to that version.", how: "Settings, System, Storage, Cleanup recommendations", page: "ms-settings:storagerecommendations" })
+        }
+    }
+    for f in w.files {
+        let name = std.text.ascii_lower_str(f.name)
+        if f.size >= OLD_SIZE && (name.ends_with(".vhdx") || name.ends_with(".vhd")) {
+            out.push(Tip { title: "Virtual disk ${f.name}", size: f.size, about: join(w.path_of(f.node), f.name), how: "It keeps its size when files in it go. Shut WSL or Docker down, then use compact vdisk in diskpart.", page: "" })
+        }
+    }
+    let cloud = join(p.home, "OneDrive")
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        if w.nodes[i].size >= OLD_SIZE && same_path(w.nodes[i].name, "OneDrive") && same_path(w.path_of(i.to_u32()), cloud) {
+            out.push(Tip { title: "OneDrive files kept on this PC", size: w.nodes[i].size, about: "They can stay in the cloud and download when you open them.", how: "Right-click the folder in Explorer, then Free up space", page: cloud.clone() })
+        }
+        i += 1
+    }
+    out.sort_by { (a: Tip, b: Tip) -> Ordering => b.size.cmp(a.size) }
+    out.push(Tip { title: "Restore points", size: 0, about: "Older copies of system files. Windows shows their size only to administrators.", how: "Choose the drive, then Configure, to set a limit or delete them", page: "SystemPropertiesProtection.exe" })
+    out.push(Tip { title: "Storage Sense", size: 0, about: "Windows can empty temporary files and the Recycle Bin on a schedule.", how: "Settings, System, Storage, Storage Sense", page: "ms-settings:storagesense" })
+    out
+}

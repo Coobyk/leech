@@ -1,0 +1,71 @@
+/// Leech's own files: the history of what was removed, and the two lists the user can edit.
+namespace leech.core
+
+pub fn keep_file(own: str) -> str { join(own, "keep.txt") }
+pub fn projects_file(own: str) -> str { join(own, "projects.txt") }
+pub fn history_file(own: str) -> str { join(own, "history.log") }
+
+/// The paths in a list file: one per line, `#` starts a comment, `%NAME%` variables are filled in.
+pub fn read_list(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, Win } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim().replace("/", "\\")
+        if line.is_empty() || line.starts_with("#") { continue }
+        let full = fill_variables(line)
+        while full.len() > 3 && full.ends_with("\\") { full = full[0..full.len() - 1].clone() }
+        out.push(resolve(full) ?? full)
+    }
+    out
+}
+
+priv fn fill_variables(line: str) -> str needs { std.sys.Env } {
+    let parts = line.split("%")
+    if parts.len() < 3 { return line.clone() }
+    let out = parts[0].clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        if i + 1 < parts.len() {
+            out.push(std.sys.Env.var(parts[i]) ?? "%${parts[i]}%")
+            out.push(parts[i + 1])
+        } else { out.push("%${parts[i]}") }
+        i += 2
+    }
+    out
+}
+
+/// Makes a list file with a line of help in it, unless it is there already.
+pub fn prepare_list(path: str, help: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    if !std.sys.Fs.exists(path)? { std.sys.write_text(path, "# $help\r\n")? }
+}
+
+/// Adds one line to the history. A history that can't be written never stops a removal.
+pub fn log_removed(own: str, command: str, how: str, bytes: u64, path: str) needs { std.sys.Fs, Win } {
+    try {
+        std.sys.Fs.make_dir_all(own)?
+        let fd = std.sys.Fs.open(history_file(own), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${time_text(now_ticks())}\t$command\t$how\t$bytes\t$path\r\n")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Removes one item the way it asks for and writes it down. Administrator jobs run elsewhere.
+pub fn remove_item(p: Places, command: str, it: Item) -> Removed needs { Win, std.tasks.Tasks, std.sys.Fs } {
+    let out = Removed {}
+    match it.act {
+        .EmptyBin => {
+            if empty_bin() { out.bytes = it.size; out.files = 1 } else { out.kept = 1 }
+            log_removed(p.own, command, "emptied", out.bytes, "Recycle Bin")
+        }
+        .System { .. } => {}
+        .Delete | .Recycle => {
+            for part in it.parts {
+                let r = if it.act == .Recycle { recycle_part(p, part) } else { remove_part(p, part) }
+                if r.files > 0 || r.bytes > 0 { log_removed(p.own, command, if it.act == .Recycle { "recycled" } else { "deleted" }, r.bytes, part.path) }
+                out.add(r)
+            }
+        }
+    }
+    out
+}

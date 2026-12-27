@@ -1,0 +1,176 @@
+/// What must never happen, checked on real files in a temporary folder.
+namespace leech.core
+
+priv fn fake_places(root: str) -> Places {
+    let home = join(root, "home")
+    Places {
+        home: home.clone(), local: join(home, "AppData\\Local"), roaming: join(home, "AppData\\Roaming"), low: join(home, "AppData\\LocalLow"),
+        temp: join(home, "AppData\\Local\\Temp"), downloads: join(home, "Downloads"), desktop: join(home, "Desktop"),
+        windows: join(root, "Windows"), program_data: join(root, "ProgramData"), own: join(home, "AppData\\Local\\Leech"),
+        anchors: [home.clone(), join(home, "AppData\\Local"), join(home, "Downloads")], sealed: [join(root, "Windows")], keep: [join(home, "kept\\inner")],
+    }
+}
+
+/// A temporary folder by its real path (`%TEMP%` can be a short 8.3 name).
+priv fn real_temp(t: std.r#test.TempDir) -> str needs { Win } { resolve(t.path()) ?? t.path().clone() }
+
+priv fn shell(line: str) needs { std.sys.Process } {
+    let _ = std.sys.Process.run_status(std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", line)) ?? std.sys.Output { status: std.sys.Exit.Code(1), stdout: "", stderr: "" }
+}
+
+test "plain paths only" {
+    assert is_plain_path("C:\\Users\\me\\x")
+    for bad in ["", "C:\\", "C:", "relative\\x", "\\\\server\\share\\x", "\\\\?\\C:\\x", "C:\\a\\..\\Windows", "C:\\a\\.\\b", "C:/a/b", "C:\\a\\b\\", "C:\\a\\\\b", "C:\\a:stream", "C:\\a*", "C:\\dot.", "C:\\space "] {
+        assert !is_plain_path(bad)
+    }
+}
+
+test "anchors, sealed folders and the keep list are refused" {
+    let p = fake_places("C:\\t")
+    for bad in ["C:\\t", "C:\\t\\home", "C:\\T\\HOME", "C:\\t\\home\\AppData", "C:\\t\\home\\AppData\\Local", "C:\\t\\home\\Downloads", "C:\\t\\Windows", "C:\\t\\Windows\\Temp\\x", "C:\\t\\home\\kept", "C:\\t\\home\\kept\\inner", "C:\\t\\home\\kept\\inner\\x", "C:\\t\\home\\AppData\\Local\\Leech\\history.log"] {
+        assert refusal(p, bad) is .Some(_)
+    }
+    for fine in ["C:\\t\\home\\AppData\\Local\\npm-cache", "C:\\t\\home\\Downloads\\setup.exe", "C:\\t\\home\\keptother", "C:\\t\\WindowsOther"] {
+        assert refusal(p, fine) is .None
+    }
+}
+
+test "this PC's own important folders are refused" {
+    provide { std.sys.Host, Win } {
+        let p = Places.find([])
+        for bad in [p.home.clone(), p.local.clone(), p.roaming.clone(), p.temp.clone(), p.downloads.clone(), p.desktop.clone(), p.windows.clone(), join(p.windows, "System32"), p.program_data.clone(), join(p.home, ".ssh"), join(p.home, ".ssh\\id_ed25519"), "C:\\Users", "C:\\Program Files", "C:\\Program Files\\Git", join(p.local, "Package Cache"), join(p.roaming, "Microsoft")] {
+            assert refusal(p, bad) is .Some(_)
+        }
+    }
+}
+
+test "removing a folder leaves what a junction points at" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        let cache = join(root, "home\\cache")
+        std.sys.Fs.make_dir_all(join(cache, "a\\b"))?
+        std.sys.Fs.make_dir_all(join(root, "precious"))?
+        std.sys.write_text(join(root, "precious\\photo.txt"), "keep me")?
+        std.sys.write_text(join(cache, "a\\b\\x.bin"), "12345")?
+        std.sys.write_text(join(cache, "read-only.bin"), "123")?
+        shell("attrib +R \"$cache\\read-only.bin\"")
+        shell("mklink /J \"$cache\\a\\link\" \"$root\\precious\"")
+        assert exists(join(cache, "a\\link\\photo.txt"))
+        let .Some(part) = part_of(p, cache, 0) else { assert false; return }
+        let r = remove_part(p, part)
+        assert r.bytes == 8
+        assert r.kept == 0
+        assert !exists(cache)
+        assert exists(join(root, "precious\\photo.txt"))
+    }
+}
+
+test "a folder swapped after the scan stays" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        let cache = join(root, "home\\cache")
+        std.sys.Fs.make_dir_all(cache)?
+        let .Some(part) = part_of(p, cache, 0) else { assert false; return }
+        // Another folder takes its name.
+        shell("ren \"$cache\" old && mkdir \"$cache\" && echo new> \"$cache\\new.txt\"")
+        assert exists(join(cache, "new.txt"))
+        let r = remove_part(p, part)
+        assert r.kept == 1
+        assert exists(join(cache, "new.txt"))
+        assert recycle_part(p, part).kept == 1
+        assert exists(join(cache, "new.txt"))
+    }
+}
+
+test "paths that are links or go through one are not listed" {
+    provide { std.sys.Host, Win } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        std.sys.Fs.make_dir_all(join(root, "elsewhere\\cache"))?
+        std.sys.Fs.make_dir_all(join(root, "home"))?
+        shell("mklink /J \"$root\\home\\moved\" \"$root\\elsewhere\"")
+        assert exists(join(root, "home\\moved\\cache"))
+        assert part_of(p, join(root, "home\\moved"), 0) is .None
+        assert part_of(p, join(root, "home\\moved\\cache"), 0) is .None
+        assert part_of(p, join(root, "elsewhere\\cache"), 0) is .Some(_)
+    }
+}
+
+test "hard links free nothing while another name exists" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        let cache = join(root, "home\\cache")
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.write_text(join(root, "home\\original.txt"), "0123456789")?
+        shell("mklink /H \"$cache\\twin.txt\" \"$root\\home\\original.txt\"")
+        assert exists(join(cache, "twin.txt"))
+        let .Some(part) = part_of(p, cache, 0) else { assert false; return }
+        let r = remove_part(p, part)
+        assert r.files == 1
+        assert r.bytes == 0
+        assert std.sys.Fs.read_text(join(root, "home\\original.txt"))? == "0123456789"
+    }
+}
+
+test "a file in use stays and the rest goes" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        let cache = join(root, "home\\cache")
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.write_text(join(cache, "busy.db"), "busy")?
+        std.sys.write_text(join(cache, "free.db"), "free!")?
+        // Open for reading, sharing with nobody.
+        let h = Win.create_file(wide_path(join(cache, "busy.db")), 0x8000_0000, 0, 0, 3, 0, 0)
+        assert h != INVALID_HANDLE
+        assert is_locked(join(cache, "busy.db"))
+        assert !is_locked(join(cache, "free.db"))
+        let .Some(part) = part_of(p, cache, 0) else { assert false; return }
+        let r = remove_part(p, part)
+        assert r.bytes == 5
+        assert r.kept == 1
+        assert exists(join(cache, "busy.db"))
+        assert !exists(join(cache, "free.db"))
+        let _ = Win.close_handle(h)
+    }
+}
+
+test "very long paths are removed too" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("leech")?
+        defer t.close()?
+        let root = real_temp(t)
+        let p = fake_places(root)
+        let cache = join(root, "home\\cache")
+        let deep = cache.clone()
+        for _i in 0..12 { deep = join(deep, "a-folder-name-of-thirty-letters") }
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.write_text(join(deep, "zażółć gęślą.txt"), "1234")?
+        assert deep.len() > 300
+        let .Some(part) = part_of(p, cache, 0) else { assert false; return }
+        let r = remove_part(p, part)
+        assert r.bytes == 4
+        assert !exists(cache)
+    }
+}
+
+test "Windows' files at the top of a drive are refused" {
+    provide { std.sys.Host, Win } {
+        let p = Places.find([])
+        for path in ["C:\\pagefile.sys", "C:\\hiberfil.sys", "D:\\Recovery\\x", "C:\\bootmgr", "C:\\Windows\\explorer.exe", "C:\\Users"] { assert refusal(p, path) is .Some(_) }
+        assert refusal(p, "D:\\Games\\old") is .None
+    }
+}

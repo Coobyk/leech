@@ -1,0 +1,206 @@
+/// Installed programs, their own uninstallers, and what those leave behind.
+namespace leech.core
+
+pub struct App {
+    pub name: str,
+    pub publisher: str,
+    pub version: str,
+    pub size: u64,
+    pub location: str,
+    pub command: str,
+    priv root: u64,
+    priv key: str,
+    priv view_flag: u32,
+}
+
+priv const UNINSTALL: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+
+/// Every program that shows up in Windows' own list, by name.
+pub fn installed_apps() -> Vec<App> needs { Win } {
+    let out: Vec<App> = []
+    read_apps(mut out, HKLM, VIEW_64)
+    read_apps(mut out, HKLM, VIEW_32)
+    read_apps(mut out, HKCU, VIEW_64)
+    out.sort_by { (a: App, b: App) -> Ordering => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) }
+    out
+}
+
+priv fn read_apps(mut out: Vec<App>, root: u64, view_flag: u32) needs { Win } {
+    let .Some(top) = open_key(root, UNINSTALL, view_flag) else { return }
+    for sub in sub_keys(top) {
+        let path = "${UNINSTALL}\\$sub"
+        let .Some(k) = open_key(root, path, view_flag) else { continue }
+        let name = read_text(k, "DisplayName") ?? ""
+        let command = read_text(k, "UninstallString") ?? ""
+        let hidden = (read_number(k, "SystemComponent") ?? 0) == 1 || read_text(k, "ParentKeyName") is .Some(_)
+            || (read_text(k, "ReleaseType") ?? "").contains("Update")
+        if !name.is_empty() && !command.is_empty() && !hidden {
+            let twin = false
+            for a in out { if a.name == name && a.command == command { twin = true } }
+            if !twin {
+                out.push(App {
+                    name: name.trim(), publisher: (read_text(k, "Publisher") ?? "").trim(), version: read_text(k, "DisplayVersion") ?? "",
+                    size: (read_number(k, "EstimatedSize") ?? 0) * 1024,
+                    location: unquote(read_text(k, "InstallLocation") ?? ""), command, root, key: path, view_flag,
+                })
+            }
+        }
+        let _ = Win.reg_close(k)
+    }
+    let _ = Win.reg_close(top)
+}
+
+priv fn unquote(s: str) -> str {
+    let t = s.trim().replace("\"", "")
+    while t.len() > 3 && t.ends_with("\\") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+pub fn App.is_installed(a: App) -> bool needs { Win } { reg_key_exists(a.root, a.key, a.view_flag) }
+
+pub struct CommandLine { pub program: str, pub args: str }
+
+/// Splits an uninstall command. Many are written without the quotes their spaces need.
+pub fn split_command(command: str) -> CommandLine {
+    let c = command.trim()
+    if c.starts_with("\"") {
+        let end = c.find_from("\"", 1) ?? c.len()
+        let rest = if end + 1 < c.len() { c[end + 1..].clone().trim() } else { "" }
+        return CommandLine { program: c[1..end].clone(), args: rest }
+    }
+    let exe = std.text.ascii_lower_str(c).find(".exe") ?? std.u64.MAX
+    let end = if exe != std.u64.MAX { exe + 4 } else { c.find(" ") ?? c.len() }
+    let rest = if end < c.len() { c[end..].clone().trim() } else { "" }
+    CommandLine { program: c[0..end].clone(), args: rest }
+}
+
+/// The program's own uninstaller. `msiexec /I` opens a repair menu, so it becomes `/X`.
+pub fn App.uninstaller(a: App) -> CommandLine {
+    let line = split_command(a.command)
+    if std.text.ascii_lower_str(line.program).ends_with("msiexec.exe") {
+        line.args = line.args.replace("/I{", "/X{").replace("/i{", "/X{")
+    }
+    line
+}
+
+/// Starts a program the way Explorer does, so Windows can ask for administrator rights itself.
+/// Waits until it ends and answers its exit code; `None` when it didn't start.
+pub fn launch(line: CommandLine, as_admin: bool) -> Option<u32> needs { Win } {
+    let verb = wide(if as_admin { "runas" } else { "open" })
+    let file = wide(line.program)
+    let args = wide(line.args)
+    let info = ShellExecute {
+        mask: 0x40 | 0x400, verb: address_of(mut verb), file: address_of(mut file), params: address_of(mut args),
+    }
+    let ok = Win.shell_execute(mut info)
+    keep_alive(verb)
+    keep_alive(file)
+    keep_alive(args)
+    if ok == 0 { return .None }
+    if info.process == 0 { return .Some(0) }
+    let _ = Win.wait(info.process, std.u32.MAX)
+    let code: u32 = 0
+    let _ = Win.exit_code(info.process, mut code)
+    let _ = Win.close_handle(info.process)
+    .Some(code)
+}
+
+/// Opens a settings page, folder or program and does not wait for it.
+pub fn open_page(target: str) needs { Win } {
+    let verb = wide("open")
+    let file = wide(target)
+    let info = ShellExecute { mask: 0x400, verb: address_of(mut verb), file: address_of(mut file) }
+    let _ = Win.shell_execute(mut info)
+    keep_alive(verb)
+    keep_alive(file)
+}
+
+/// Runs the chosen administrator jobs in one elevated copy of Leech. One question from Windows.
+/// The answer is a bit per job that worked, or `None` when the user said no.
+pub fn run_as_admin(numbers: Vec<u32>) -> Option<u32> needs { Win } {
+    let buf: Vec<u16> = Vec.filled<u16>(32768, 0)
+    let _ = Win.module_path(0, mut buf, 32768)
+    let list = [("$n") for n in numbers]
+    launch(CommandLine { program: units_to_str(buf), args: "--admin-jobs ${std.text.join(list, ",")}" }, true)
+}
+
+/// `Obsidian 1.8.2 (x64)` and `obsidian` are the same name: letters and digits, without versions.
+pub fn plain_name(name: str) -> str {
+    let out = ""
+    let cut = name.find(" (") ?? name.len()
+    for word in name[0..cut].clone().split(" ") {
+        if !word.is_empty() && is_version(word) { continue }
+        for b in std.bytes.of_str(std.text.ascii_lower_str(word)) {
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+        }
+    }
+    out
+}
+
+priv fn is_version(word: str) -> bool {
+    let digits = false
+    let i: u64 = 0
+    while i < word.len() {
+        let b = word.byte(i)
+        if b >= '0' && b <= '9' { digits = true } else if b != '.' && !(i == 0 && (b == 'v' || b == 'V')) { return false }
+        i += 1
+    }
+    digits && word.contains(".")
+}
+
+priv const SHARED_NAMES: str = " microsoft google windows adobe common intel nvidia amd temp packages programs apple mozilla valve update updater setup launcher default data cache node python java steam "
+
+/// What an uninstaller left. Only exact names count, and a match by name alone starts unticked.
+pub fn leftovers_of(p: Places, a: App, still_there: Vec<App>) -> Vec<Item> needs { Win } {
+    let out: Vec<Item> = []
+    let name = plain_name(a.name)
+    let publisher = plain_name(a.publisher)
+    for other in still_there { if plain_name(other.name) == name { return out } }
+    if a.location.len() > 3 { add_leftover(mut out, p, a, a.location, true, "Where it was installed") }
+    if name.len() < 4 || SHARED_NAMES.contains(" $name ") { return out }
+    for base in [p.local.clone(), p.roaming.clone(), p.low.clone(), p.program_data.clone(), join(p.local, "Programs")] {
+        let .Some(entries) = list_dir(base) else { continue }
+        for e in entries {
+            if !e.dir || e.link { continue }
+            let folder = plain_name(e.name)
+            if folder == name { add_leftover(mut out, p, a, join(base, e.name), false, "Same name. Can hold your settings and data.") }
+            else if folder == "${name}updater" { add_leftover(mut out, p, a, join(base, e.name), true, "Its updater") }
+            else if publisher.len() >= 4 && folder == publisher {
+                // Publisher\Name
+                for inner in list_dir(join(base, e.name)) ?? [] {
+                    if inner.dir && !inner.link && plain_name(inner.name) == name {
+                        add_leftover(mut out, p, a, join(join(base, e.name), inner.name), false, "Same name. Can hold your settings and data.")
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_leftover(mut out: Vec<Item>, p: Places, a: App, path: str, ticked: bool, note: str) needs { Win } {
+    for it in out { if same_path(it.path, path) { return } }
+    if !is_dir(path) { return }
+    let .Some(part) = part_of(p, path, 0) else { return }
+    let it = Item.new(a.name, name_of(path), path, .Recycle)
+    it.ticked = ticked
+    it.note = note.clone()
+    it.parts.push(part)
+    out.push(it)
+}
+
+/// Fills in the sizes of items made outside a scan.
+pub fn measure(mut items: Vec<Item>) needs { Win, std.tasks.Tasks } {
+    for it in mut items {
+        it.size = 0
+        for part in mut it.parts {
+            let w = Walk.new(false)
+            let _ = w.add_root(part.path)
+            while w.step() {}
+            w.finish()
+            part.size = w.nodes[0].size
+            it.size += part.size
+            if w.nodes[0].newest > it.newest { it.newest = w.nodes[0].newest }
+        }
+    }
+}

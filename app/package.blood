@@ -1,0 +1,13 @@
+/// The terminal interface: commands, screens and plain output for scripts.
+Package {
+    name: "leech"
+    version: "0.1.0"
+    entry: "leech.main"
+    ffi: Ffi {}
+    windows: Windows { product: "Leech", description: "Disk cleaner for Windows" }
+    deps: [
+        Dep { name: "leech.core", allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+}

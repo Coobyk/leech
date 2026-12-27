@@ -1,0 +1,289 @@
+/// Every Win32 call Leech makes, and small safe wrappers around them.
+namespace leech.core
+
+pub const INVALID_HANDLE: u64 = std.u64.MAX
+
+priv const ATTR_READONLY: u32 = 0x1
+priv const ATTR_DIRECTORY: u32 = 0x10
+priv const ATTR_REPARSE: u32 = 0x400
+/// Set on OneDrive files whose bytes are only in the cloud: they take no space here.
+priv const ATTR_RECALL_ON_DATA: u32 = 0x40_0000
+priv const ATTR_OFFLINE: u32 = 0x1000
+/// Reparse tags with this bit name another place (junctions, symbolic links).
+priv const TAG_NAME_SURROGATE: u32 = 0x2000_0000
+
+@derive(Copy)
+@repr(C)
+pub struct FileTime { pub low: u32 = 0, pub high: u32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct FindData {
+    pub attrs: u32,
+    pub created: FileTime,
+    pub accessed: FileTime,
+    pub written: FileTime,
+    pub size_high: u32,
+    pub size_low: u32,
+    pub tag: u32,
+    pub reserved: u32,
+    pub name: [u16; 260],
+    pub short_name: [u16; 14],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct HandleInfo {
+    pub attrs: u32 = 0,
+    pub created: FileTime = FileTime {},
+    pub accessed: FileTime = FileTime {},
+    pub written: FileTime = FileTime {},
+    pub volume: u32 = 0,
+    pub size_high: u32 = 0,
+    pub size_low: u32 = 0,
+    pub links: u32 = 0,
+    pub index_high: u32 = 0,
+    pub index_low: u32 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SystemTime {
+    pub year: u16 = 0, pub month: u16 = 0, pub weekday: u16 = 0, pub day: u16 = 0,
+    pub hour: u16 = 0, pub minute: u16 = 0, pub second: u16 = 0, pub ms: u16 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct MemoryStatus {
+    pub length: u32 = 64, pub load: u32 = 0,
+    pub total: u64 = 0, pub free: u64 = 0,
+    pub page_total: u64 = 0, pub page_free: u64 = 0,
+    pub virt_total: u64 = 0, pub virt_free: u64 = 0, pub ext: u64 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PowerStatus {
+    pub ac: u8 = 255, pub flag: u8 = 255, pub percent: u8 = 255, pub saver: u8 = 0,
+    pub seconds: u32 = 0, pub full_seconds: u32 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessEntry {
+    pub size: u32, pub usage: u32, pub pid: u32, pub heap: u64, pub module: u32, pub threads: u32,
+    pub parent: u32, pub priority: i32, pub flags: u32, pub name: [u16; 260],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessMemory {
+    pub size: u32 = 72, pub faults: u32 = 0, pub peak: u64 = 0, pub working: u64 = 0,
+    pub a: u64 = 0, pub b: u64 = 0, pub c: u64 = 0, pub d: u64 = 0, pub pagefile: u64 = 0, pub peak_pagefile: u64 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BinInfo { pub size: u32 = 24, pub pad: u32 = 0, pub bytes: i64 = 0, pub items: i64 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct ShellFileOp {
+    pub window: u64 = 0, pub what: u32 = 0, pub pad: u32 = 0, pub from_path: u64 = 0, pub to_path: u64 = 0,
+    pub flags: u16 = 0, pub pad2: u16 = 0, pub aborted: i32 = 0, pub mappings: u64 = 0, pub title: u64 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ShellExecute {
+    pub size: u32 = 112, pub mask: u32 = 0, pub window: u64 = 0, pub verb: u64 = 0, pub file: u64 = 0,
+    pub params: u64 = 0, pub dir: u64 = 0, pub show: i32 = 1, pub pad: u32 = 0, pub instance: u64 = 0,
+    pub id_list: u64 = 0, pub class_name: u64 = 0, pub class_key: u64 = 0, pub hot_key: u32 = 0, pub pad2: u32 = 0,
+    pub icon: u64 = 0, pub process: u64 = 0,
+}
+
+pub shareable extern service Win {
+    fn find_first(@ptr path: [u16], level: i32, mut data: FindData, op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_next(handle: u64, mut data: FindData) -> i32 = "FindNextFileW";
+    fn find_close(handle: u64) -> i32 = "FindClose";
+    fn last_error() -> u32 = "GetLastError";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn handle_info(handle: u64, mut info: HandleInfo) -> i32 = "GetFileInformationByHandle";
+    fn set_info(handle: u64, class: i32, @ptr mut data: [u32], bytes: u32) -> i32 = "SetFileInformationByHandle";
+    fn final_path(handle: u64, @ptr mut out: [u16], cap: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn disk_space(@ptr path: [u16], mut mine: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn drives() -> u32 = "GetLogicalDrives";
+    fn drive_type(@ptr path: [u16]) -> u32 = "GetDriveTypeW";
+    fn memory(mut status: MemoryStatus) -> i32 = "GlobalMemoryStatusEx";
+    fn cpu_times(mut idle: FileTime, mut kernel: FileTime, mut user: FileTime) -> i32 = "GetSystemTimes";
+    fn power(mut status: PowerStatus) -> i32 = "GetSystemPowerStatus";
+    fn uptime_ms() -> u64 = "GetTickCount64";
+    fn now(mut time: FileTime) = "GetSystemTimeAsFileTime";
+    fn to_system_time(time: FileTime, mut out: SystemTime) -> i32 = "FileTimeToSystemTime";
+    fn to_local(time: FileTime, mut out: FileTime) -> i32 = "FileTimeToLocalFileTime";
+    fn process_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn process_first(snapshot: u64, mut entry: ProcessEntry) -> i32 = "Process32FirstW";
+    fn process_next(snapshot: u64, mut entry: ProcessEntry) -> i32 = "Process32NextW";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_memory(process: u64, mut memory: ProcessMemory, bytes: u32) -> i32 = "K32GetProcessMemoryInfo";
+    fn reg_open(root: u64, @ptr path: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW";
+    fn reg_close(key: u64) -> i32 = "RegCloseKey";
+    fn reg_enum(key: u64, index: u32, @ptr mut name: [u16], mut len: u32, reserved: u64, class: u64, class_len: u64, time: u64) -> i32 = "RegEnumKeyExW";
+    fn reg_get(key: u64, sub: u64, @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut bytes: u32) -> i32 = "RegGetValueW";
+    fn shell_file_op(mut op: ShellFileOp) -> i32 = "SHFileOperationW";
+    fn bin_query(root: u64, mut info: BinInfo) -> i32 = "SHQueryRecycleBinW";
+    fn bin_empty(window: u64, root: u64, flags: u32) -> i32 = "SHEmptyRecycleBinW";
+    fn shell_execute(mut info: ShellExecute) -> i32 = "ShellExecuteExW";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn module_path(module: u64, @ptr mut out: [u16], cap: u32) -> u32 = "GetModuleFileNameW";
+    /// Appends `tail` to `text` and answers `text`'s own address, which is how a buffer's address
+    /// gets into a struct Windows reads.
+    fn append(@ptr mut text: [u16], @ptr tail: [u16]) -> u64 = "lstrcatW";
+    fn sleep(ms: u32) = "Sleep";
+    fn read_file(handle: u64, @ptr mut into: [u8], cap: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn system_dir(@ptr mut out: [u16], cap: u32) -> u32 = "GetSystemDirectoryW";
+}
+
+/// A path as Win32 takes it: absolute, NUL-terminated, and with the prefix that lifts the 260
+/// character limit and turns off path rewriting (`..`, trailing dots).
+pub fn wide_path(path: str) -> Vec<u16> {
+    std.sys.utf8_to_utf16_nul("\\\\?\\$path")
+}
+
+pub fn wide(text: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(text) }
+
+priv fn units_to_str(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+pub fn FileTime.ticks(t: FileTime) -> u64 { (t.high.to_u64() << 32) | t.low.to_u64() }
+
+pub fn ticks_to_time(ticks: u64) -> FileTime {
+    FileTime { low: (ticks & 0xFFFF_FFFF).to_u32(), high: (ticks >> 32).to_u32() }
+}
+
+pub const TICKS_PER_DAY: u64 = 864_000_000_000
+
+/// Now, in 100 ns ticks since 1601: the unit of every file time here.
+pub fn now_ticks() -> u64 needs { Win } {
+    let t = FileTime {}
+    Win.now(mut t)
+    t.ticks()
+}
+
+/// `2026-12-27 18:04`, local time.
+pub fn time_text(ticks: u64) -> str needs { Win } {
+    let local = FileTime {}
+    let _ = Win.to_local(ticks_to_time(ticks), mut local)
+    let s = SystemTime {}
+    let _ = Win.to_system_time(local, mut s)
+    "${s.year}-${two(s.month)}-${two(s.day)} ${two(s.hour)}:${two(s.minute)}"
+}
+
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub struct Entry {
+    pub name: str,
+    pub size: u64,
+    pub written: u64,
+    pub dir: bool,
+    /// A junction or symbolic link. Never followed.
+    pub link: bool,
+}
+
+/// What a folder holds, or `None` when it can't be read.
+pub fn list_dir(path: str) -> Option<Vec<Entry>> needs { Win } {
+    let data = FindData {
+        attrs: 0, created: FileTime {}, accessed: FileTime {}, written: FileTime {}, size_high: 0, size_low: 0,
+        tag: 0, reserved: 0, name: [0; 260], short_name: [0; 14],
+    }
+    let sep = if path.ends_with("\\") { "" } else { "\\" }
+    // Basic info (no short names) and large fetches: the fast way to list a folder.
+    let handle = Win.find_first(wide_path("$path$sep*"), 1, mut data, 0, 0, 2)
+    if handle == INVALID_HANDLE { return .None }
+    let out: Vec<Entry> = []
+    while true {
+        let name = units_to_str(data.name)
+        if name != "." && name != ".." {
+            let reparse = (data.attrs & ATTR_REPARSE) != 0
+            let link = reparse && (data.tag & TAG_NAME_SURROGATE) != 0
+            let away = (data.attrs & (ATTR_RECALL_ON_DATA | ATTR_OFFLINE)) != 0
+            let size = if away { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
+            out.push(Entry { name, size, written: data.written.ticks(), dir: (data.attrs & ATTR_DIRECTORY) != 0, link })
+        }
+        if Win.find_next(handle, mut data) == 0 { break }
+    }
+    let _ = Win.find_close(handle)
+    .Some(out)
+}
+
+pub enum Kind { Missing, File, Dir }
+
+pub fn kind_of(path: str) -> Kind needs { Win } {
+    let a = Win.attributes(wide_path(path))
+    if a == std.u32.MAX { .Missing } else if (a & ATTR_DIRECTORY) != 0 { .Dir } else { .File }
+}
+
+pub fn exists(path: str) -> bool needs { Win } { !(kind_of(path) is .Missing) }
+pub fn is_dir(path: str) -> bool needs { Win } { kind_of(path) is .Dir }
+
+/// The address of a NUL-terminated buffer. The caller keeps the buffer alive with [[keep_alive]].
+priv fn address_of(mut text: Vec<u16>) -> u64 needs { Win } { Win.append(mut text, wide("")) }
+
+priv fn keep_alive<T>(_v: T) {}
+
+priv const OPEN_EXISTING: u32 = 3
+priv const SHARE_ALL: u32 = 7
+/// Folders can be opened, and a link is opened itself instead of what it points at.
+priv const OPEN_AS_IS: u32 = 0x0220_0000
+
+/// Which file or folder this really is, whatever its path says.
+@derive(Copy, Eq)
+pub struct Ident { pub volume: u32 = 0, pub index: u64 = 0 }
+
+pub fn HandleInfo.ident(i: HandleInfo) -> Ident {
+    Ident { volume: i.volume, index: (i.index_high.to_u64() << 32) | i.index_low.to_u64() }
+}
+
+pub fn ident_of(path: str) -> Option<Ident> needs { Win } {
+    let h = Win.create_file(wide_path(path), 0x80, SHARE_ALL, 0, OPEN_EXISTING, OPEN_AS_IS, 0)
+    if h == INVALID_HANDLE { return .None }
+    let info = HandleInfo {}
+    let ok = Win.handle_info(h, mut info)
+    let _ = Win.close_handle(h)
+    if ok == 0 { .None } else { .Some(info.ident()) }
+}
+
+/// Where an open handle really is, with every link on the way resolved.
+priv fn real_path(handle: u64) -> Option<str> needs { Win } {
+    let buf: Vec<u16> = Vec.filled<u16>(32768, 0)
+    let n = Win.final_path(handle, mut buf, 32768, 0)
+    if n == 0 || n >= 32768 { return .None }
+    let text = units_to_str(buf)
+    if text.starts_with("\\\\?\\UNC\\") { .None }
+    else if text.starts_with("\\\\?\\") { .Some(text[4..].clone()) }
+    else { .None }
+}
+
+/// The real path behind `path`, following links. `None` for network paths and what isn't there.
+pub fn resolve(path: str) -> Option<str> needs { Win } {
+    let h = Win.create_file(wide_path(path), 0x80, SHARE_ALL, 0, OPEN_EXISTING, 0x0200_0000, 0)
+    if h == INVALID_HANDLE { return .None }
+    let found = real_path(h)
+    let _ = Win.close_handle(h)
+    found
+}
+
+/// Whether another program holds this file so that nobody else may open it.
+pub fn is_locked(path: str) -> bool needs { Win } {
+    let h = Win.create_file(wide_path(path), 0x8000_0000, 0, 0, OPEN_EXISTING, 0, 0)
+    if h == INVALID_HANDLE { return Win.last_error() == 32 }
+    let _ = Win.close_handle(h)
+    false
+}

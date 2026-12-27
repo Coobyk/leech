@@ -1,0 +1,222 @@
+/// Finds files that are the same byte for byte. It reads a file only when another has its size,
+/// and all of it only when their first parts match too.
+namespace leech.core
+
+priv const HEAD: u64 = 65_536
+priv const CHUNK: u64 = 4_194_304
+
+@derive(Copy, Eq)
+priv enum TwinPhase { Heads, Whole, Done }
+
+pub struct Twins {
+    /// The answer once `step` says false: copies next to each other, the most wasted space first.
+    pub found: Vec<Found>,
+    pub read: u64,
+    pub to_read: u64,
+    priv files: Vec<Found>,
+    priv phase: TwinPhase,
+    priv next: u64,
+    priv keys: Vec<str>,
+    priv handle: u64,
+    priv sum: std.crypto.Sha256,
+    priv buf: Vec<u8>,
+}
+
+/// Only your own kinds of files, outside app folders. Programs often need each of their copies.
+pub fn Twins.start(w: Walk, p: Places, mut m: Marks, node: u32) -> Twins needs { Win } {
+    let inside = scope_of(w, node)
+    let same: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let mine: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.files.len() {
+        if !w.files[i].dir_link && w.files[i].size > 0 && inside[w.files[i].node.to_u64()] && file_kind(w.files[i].name) < 5 {
+            mine.push(i)
+            let had = same.lookup(w.files[i].size) ?? 0
+            let _ = same.put(w.files[i].size, had + 1)
+        }
+        i += 1
+    }
+    let files: Vec<Found> = []
+    let projects = std.Map.new<str, bool>()
+    for k in mine {
+        if (same.lookup(w.files[k].size) ?? 0) < 2 { continue }
+        let f = found_file(w, w.files[k])
+        if !own_file(p, f.path) || refusal(p, f.path) is .Some(_) || m.of(p, f.path, false) is .Some(_) { continue }
+        if in_project(mut projects, parent_of(f.path)) { continue }
+        files.push(f)
+    }
+    Twins { found: [], read: 0, to_read: 0, files, phase: .Heads, next: 0, keys: [], handle: INVALID_HANDLE, sum: std.crypto.Sha256.new(), buf: Vec.filled<u8>(CHUNK, 0) }
+}
+
+/// Whether a file is somewhere people keep things, and not part of an app or a project's packages.
+priv fn own_file(p: Places, path: str) -> bool {
+    if is_within(path, join(p.home, "AppData")) || is_within(path, p.program_data) { return false }
+    let below = if is_within(path, p.home) { path[p.home.len()..].clone() } else { path.clone() }
+    for part in below.split("\\") {
+        // `.capy`, `.cache`: a program's own folder.
+        if part.starts_with(".") { return false }
+        for no in ["node_modules", ".git", "steamapps", "SteamLibrary", "XboxGames", "Epic Games", "$$Recycle.Bin", "Windows.old"] { if std.text.eq_ignore_ascii_case(part, no) { return false } }
+    }
+    true
+}
+
+/// Whether a folder belongs to a git checkout: every copy there is part of the project.
+priv fn in_project(mut known: std.Map<str, bool>, dir: str) -> bool needs { Win } {
+    if dir.len() <= 3 { return false }
+    if known.lookup_str(dir) is .Some(yes) { return yes }
+    let yes = exists(join(dir, ".git")) || in_project(mut known, parent_of(dir))
+    let _ = known.put(dir.clone(), yes)
+    yes
+}
+
+/// Does a little more reading. False once `found` is ready.
+pub fn Twins.step(mut t: Twins) -> bool needs { Win, std.tasks.Tasks } {
+    match t.phase {
+        .Heads => {
+            let end = std.num.min(t.next + 64, t.files.len())
+            let batch = [f.path.clone() for f in t.files[t.next..end]]
+            let heads = std.tasks.par_map_dynamic<str, str>(batch, 4) { path => head_key(path) }
+            for k in heads { t.keys.push(k.clone()) }
+            t.next = end
+            if end == t.files.len() {
+                t.keep_repeated()
+                for f in t.files { t.to_read += f.size }
+                t.next = 0
+                t.phase = .Whole
+            }
+        }
+        .Whole => t.read_on(),
+        .Done => {}
+    }
+    t.phase != .Done
+}
+
+/// Closes what is open when the user leaves early.
+pub fn Twins.cancel(mut t: Twins) needs { Win } {
+    if t.handle != INVALID_HANDLE { let _ = Win.close_handle(t.handle) }
+    t.handle = INVALID_HANDLE
+    t.phase = .Done
+}
+
+priv fn open_to_read(path: str) -> u64 needs { Win } { Win.create_file(wide_path(path), 0x8000_0000, SHARE_ALL, 0, OPEN_EXISTING, OPEN_AS_IS, 0) }
+
+/// The file's identity and a hash of its start: `volume.index:hash`. Empty when it can't be read.
+priv fn head_key(path: str) -> str needs { Win } {
+    let h = open_to_read(path)
+    if h == INVALID_HANDLE { return "" }
+    let info = HandleInfo {}
+    let buf: Vec<u8> = Vec.filled<u8>(HEAD, 0)
+    let got: u32 = 0
+    let ok = Win.handle_info(h, mut info) != 0 && Win.read_file(h, mut buf, HEAD.to_u32(), mut got, 0) != 0
+    let _ = Win.close_handle(h)
+    if !ok { return "" }
+    let id = info.ident()
+    "${id.volume}.${id.index}:${hex(std.crypto.sha256(buf[0..got.to_u64()]))}"
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = ""
+    for b in bytes {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    out
+}
+
+/// Drops files whose size and start nothing else has, and further names of the same file:
+/// removing a hard link frees nothing.
+priv fn Twins.keep_repeated(mut t: Twins) {
+    let ids = std.Set.new<str>()
+    let counts = std.Map.new<str, u64>()
+    let heads: Vec<str> = []
+    let i: u64 = 0
+    while i < t.files.len() {
+        let key = t.keys[i].clone()
+        let cut = key.find(":") ?? 0
+        let head = ""
+        if cut > 0 && ids.insert(key[0..cut].clone()) {
+            head = "${t.files[i].size}${key[cut..]}"
+            let had = counts.lookup_str(head) ?? 0
+            let _ = counts.put(head.clone(), had + 1)
+        }
+        heads.push(head)
+        i += 1
+    }
+    let left: Vec<Found> = []
+    i = 0
+    while i < t.files.len() {
+        if !heads[i].is_empty() && (counts.lookup_str(heads[i]) ?? 0) > 1 { left.push(t.files[i].clone()) }
+        i += 1
+    }
+    t.files = move left
+    t.keys = []
+}
+
+/// Reads one more piece of the current file.
+priv fn Twins.read_on(mut t: Twins) needs { Win } {
+    if t.next >= t.files.len() { t.gather(); t.phase = .Done; return }
+    if t.handle == INVALID_HANDLE {
+        t.handle = open_to_read(t.files[t.next].path)
+        t.sum = std.crypto.Sha256.new()
+        if t.handle == INVALID_HANDLE { t.keys.push(""); t.next += 1; return }
+    }
+    let got: u32 = 0
+    let ok = Win.read_file(t.handle, mut t.buf, CHUNK.to_u32(), mut got, 0) != 0
+    if ok && got > 0 {
+        t.sum.update(t.buf[0..got.to_u64()])
+        t.read += got.to_u64()
+        return
+    }
+    let _ = Win.close_handle(t.handle)
+    t.handle = INVALID_HANDLE
+    t.keys.push(if ok { "${t.files[t.next].size}:${hex(t.sum.finish())}" } else { "" })
+    t.next += 1
+}
+
+priv fn Twins.gather(mut t: Twins) {
+    let groups = std.Map.new<str, Vec<u64>>()
+    let i: u64 = 0
+    while i < t.files.len() {
+        if !t.keys[i].is_empty() { groups.push_entry(t.keys[i].clone(), i) }
+        i += 1
+    }
+    let sets: Vec<Vec<u64>> = [g.clone() for g in groups.values() if g.len() > 1]
+    sets.sort_by { (a: Vec<u64>, b: Vec<u64>) -> Ordering => (t.files[b[0]].size * (b.len() - 1)).cmp(t.files[a[0]].size * (a.len() - 1)) }
+    let n: u32 = 0
+    for g in sets {
+        n += 1
+        for k in g {
+            let f = t.files[k].clone()
+            f.twins = n
+            t.found.push(f)
+        }
+    }
+}
+
+/// Drops groups that have one file left.
+pub fn only_twins(all: Vec<Found>) -> Vec<Found> {
+    let counts = std.Map.new<u32, u64>()
+    for f in all { let had = counts.lookup(f.twins) ?? 0; let _ = counts.put(f.twins, had + 1) }
+    [f.clone() for f in all if (counts.lookup(f.twins) ?? 0) > 1]
+}
+
+priv fn unchanged(f: Found) -> Option<Ident> needs { Win } {
+    let h = Win.create_file(wide_path(f.path), 0x80, SHARE_ALL, 0, OPEN_EXISTING, OPEN_AS_IS, 0)
+    if h == INVALID_HANDLE { return .None }
+    let info = HandleInfo {}
+    let ok = Win.handle_info(h, mut info) != 0
+    let _ = Win.close_handle(h)
+    let size = (info.size_high.to_u64() << 32) | info.size_low.to_u64()
+    if ok && size == f.size && info.written.ticks() == f.written { .Some(info.ident()) } else { .None }
+}
+
+/// Whether this copy may go right now: it is as it was when compared, and so is another copy that stays.
+pub fn has_spare(f: Found, others: Vec<Found>) -> bool needs { Win } {
+    let .Some(me) = unchanged(f) else { return false }
+    for o in others {
+        if o.twins != f.twins || same_path(o.path, f.path) || o.ticked { continue }
+        if unchanged(o) is .Some(id) { if id != me { return true } }
+    }
+    false
+}

@@ -1,0 +1,140 @@
+/// The fixed places caches live on Windows. `{local}` and friends come from `Places`; a `*` stands
+/// for any part of one name. A path ending in `\*` keeps the folder and lists what is in it.
+namespace leech.core
+
+pub struct Rule {
+    pub group: str,
+    pub label: str,
+    pub path: str,
+    pub ticked: bool,
+    pub note: str,
+    /// Skipped while this program runs.
+    pub program: str,
+    pub shared: bool,
+}
+
+pub const G_WINDOWS: str = "Windows"
+pub const G_APPS: str = "App caches"
+pub const G_DEV: str = "Developer tools"
+pub const G_GPU: str = "Graphics"
+pub const G_BIN: str = "Recycle Bin"
+pub const G_ADMIN: str = "Needs administrator"
+
+priv fn yes(group: str, label: str, path: str) -> Rule {
+    Rule { group: group.clone(), label: label.clone(), path: path.clone(), ticked: true, note: "", program: "", shared: false }
+}
+
+priv fn ask(group: str, label: str, path: str, note: str) -> Rule {
+    Rule { group: group.clone(), label: label.clone(), path: path.clone(), ticked: false, note: note.clone(), program: "", shared: false }
+}
+
+priv fn app(label: str, path: str, program: str) -> Rule {
+    Rule { group: G_APPS.clone(), label: label.clone(), path: path.clone(), ticked: true, note: "", program: program.clone(), shared: false }
+}
+
+priv fn Rule.sharing(move r: Rule) -> Rule {
+    r.shared = true
+    r
+}
+
+pub fn rules() -> Vec<Rule> {
+    let gpu = "Games build it again, so each one starts slower the first time."
+    let again = "The next build downloads it again."
+    [
+        yes(G_WINDOWS, "Crash dumps", "{local}\\CrashDumps\\*"),
+        yes(G_WINDOWS, "Error reports", "{local}\\Microsoft\\Windows\\WER\\ReportArchive\\*"),
+        yes(G_WINDOWS, "Error reports", "{local}\\Microsoft\\Windows\\WER\\ReportQueue\\*"),
+        yes(G_WINDOWS, "Windows web cache", "{local}\\Microsoft\\Windows\\INetCache\\*"),
+        yes(G_WINDOWS, "Store app temporary files", "{local}\\Packages\\*\\TempState\\*"),
+
+        app("Spotify", "{local}\\Spotify\\Data", "spotify.exe"),
+        app("Steam browser", "{local}\\Steam\\htmlcache", "steam.exe"),
+        app("Epic Games Launcher", "{local}\\EpicGamesLauncher\\Saved\\webcache*", "epicgameslauncher.exe"),
+        app("Firefox", "{local}\\Mozilla\\Firefox\\Profiles\\*\\cache2", "firefox.exe"),
+
+        yes(G_DEV, "npm cache", "{local}\\npm-cache\\_cacache"),
+        yes(G_DEV, "npm cache", "{local}\\npm-cache\\_npx"),
+        yes(G_DEV, "npm cache", "{local}\\npm-cache\\_logs"),
+        yes(G_DEV, "pnpm metadata", "{local}\\pnpm-cache\\*"),
+        ask(G_DEV, "pnpm store", "{local}\\pnpm\\store", "Your projects keep working. The next pnpm install downloads again.").sharing(),
+        yes(G_DEV, "Yarn cache", "{local}\\Yarn\\Cache"),
+        yes(G_DEV, "Yarn cache", "{local}\\Yarn\\Berry\\cache"),
+        yes(G_DEV, "Bun cache", "{home}\\.bun\\install\\cache").sharing(),
+        yes(G_DEV, "pip cache", "{local}\\pip\\Cache"),
+        yes(G_DEV, "uv cache", "{local}\\uv\\cache").sharing(),
+        yes(G_DEV, "Poetry cache", "{local}\\pypoetry\\Cache\\cache"),
+        yes(G_DEV, "Poetry cache", "{local}\\pypoetry\\Cache\\artifacts"),
+        yes(G_DEV, "Cargo downloads", "{home}\\.cargo\\registry\\cache"),
+        yes(G_DEV, "Cargo downloads", "{home}\\.cargo\\registry\\src"),
+        yes(G_DEV, "Go build cache", "{local}\\go-build"),
+        ask(G_DEV, "Go modules", "{home}\\go\\pkg\\mod", again),
+        yes(G_DEV, "NuGet downloads", "{local}\\NuGet\\v3-cache"),
+        ask(G_DEV, "NuGet packages", "{home}\\.nuget\\packages", again),
+        ask(G_DEV, "Gradle caches", "{home}\\.gradle\\caches", again),
+        yes(G_DEV, "Electron downloads", "{local}\\electron\\Cache"),
+        yes(G_DEV, "Electron downloads", "{local}\\electron-builder\\Cache"),
+        yes(G_DEV, "node-gyp headers", "{local}\\node-gyp\\Cache"),
+        ask(G_DEV, "Playwright browsers", "{local}\\ms-playwright", "Get them back with: npx playwright install"),
+        yes(G_DEV, "Composer cache", "{local}\\Composer\\files"),
+        yes(G_DEV, "Composer cache", "{local}\\Composer\\repo"),
+        ask(G_DEV, "JetBrains indexes", "{local}\\JetBrains\\*\\caches", "The IDE indexes your projects again."),
+        yes(G_DEV, "VS Code downloads", "{roaming}\\Code\\CachedExtensionVSIXs"),
+        yes(G_DEV, "VS Code downloads", "{roaming}\\Code\\CachedData"),
+        yes(G_DEV, "Cursor downloads", "{roaming}\\Cursor\\CachedExtensionVSIXs"),
+        yes(G_DEV, "Cursor downloads", "{roaming}\\Cursor\\CachedData"),
+        ask(G_DEV, "Unreal derived data", "{local}\\UnrealEngine\\Common\\DerivedDataCache", "Projects open slowly once while it is rebuilt."),
+
+        ask(G_GPU, "DirectX shader cache", "{local}\\D3DSCache\\*", gpu),
+        ask(G_GPU, "NVIDIA shader cache", "{local}\\NVIDIA\\DXCache\\*", gpu),
+        ask(G_GPU, "NVIDIA shader cache", "{local}\\NVIDIA\\GLCache\\*", gpu),
+        ask(G_GPU, "NVIDIA shader cache", "{low}\\NVIDIA\\PerDriverVersion\\DXCache\\*", gpu),
+        ask(G_GPU, "AMD shader cache", "{local}\\AMD\\DxCache\\*", gpu),
+        ask(G_GPU, "AMD shader cache", "{local}\\AMD\\DxcCache\\*", gpu),
+        ask(G_GPU, "AMD shader cache", "{local}\\AMD\\VkCache\\*", gpu),
+        ask(G_GPU, "Intel shader cache", "{low}\\Intel\\ShaderCache\\*", gpu),
+    ]
+}
+
+/// One path a rule led to.
+pub struct Hit { pub path: str, pub entry: Entry }
+
+/// The real paths behind a rule's pattern. Links are left out.
+pub fn expand(p: Places, pattern: str) -> Vec<Hit> needs { Win } {
+    let full = pattern.replace("{local}", p.local).replace("{roaming}", p.roaming).replace("{low}", p.low).replace("{home}", p.home)
+    let names = full[3..].clone().split("\\")
+    let bases: Vec<str> = [full[0..3].clone()]
+    let i: u64 = 0
+    while i < names.len() {
+        let last = i + 1 == names.len()
+        // Fixed names in the middle need no listing.
+        if !last && !names[i].contains("*") {
+            bases = [join(b, names[i]) for b in bases]
+        } else {
+            let next: Vec<str> = []
+            let hits: Vec<Hit> = []
+            for b in bases {
+                if list_dir(b) is .Some(entries) {
+                    for e in entries {
+                        if !e.link && name_matches(names[i], e.name) {
+                            if last { hits.push(Hit { path: join(b, e.name), entry: e.clone() }) }
+                            else if e.dir { next.push(join(b, e.name)) }
+                        }
+                    }
+                }
+            }
+            if last { return hits }
+            bases = move next
+        }
+        i += 1
+    }
+    []
+}
+
+/// Matches one name against a pattern with at most one `*`.
+pub fn name_matches(pattern: str, name: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern)
+    let n = std.text.ascii_lower_str(name)
+    let star = p.find("*") ?? std.u64.MAX
+    if star == std.u64.MAX { return p == n }
+    n.len() + 1 >= p.len() && n.starts_with(p[0..star]) && n.ends_with(p[star + 1..])
+}

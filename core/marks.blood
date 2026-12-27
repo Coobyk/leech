@@ -1,0 +1,92 @@
+/// Says which folders and files can come back by themselves, wherever they turn up.
+namespace leech.core
+
+pub struct Mark {
+    /// What it is: `npm cache`, `Rust build`.
+    pub label: str,
+    /// False when it costs something, such as a long download, or its app is open.
+    pub safe: bool,
+}
+
+/// A rule's place on this PC. `inside` leaves the folder itself out.
+priv struct Known { path: str, inside: bool, mark: Mark }
+
+pub struct Marks { priv known: Vec<Known>, priv folders: std.Map<str, Option<Mark>> }
+
+pub fn Marks.new(p: Places) -> Marks needs { Win } {
+    let known: Vec<Known> = []
+    let running = running_programs()
+    for r in rules() {
+        let inside = r.path.ends_with("\\*")
+        let open = !r.program.is_empty() && running.contains(r.program)
+        for h in expand(p, r.path) {
+            let path = if inside { parent_of(h.path) } else { h.path.clone() }
+            let had = false
+            for k in known { if same_path(k.path, path) { had = true } }
+            if had { continue }
+            known.push(Known { path, inside, mark: Mark { label: if open { "${r.label}, open now" } else { r.label.clone() }, safe: r.ticked && !open } })
+        }
+    }
+    Marks { known, folders: std.Map.new<str, Option<Mark>>() }
+}
+
+/// What this path is part of, when that is something an app or a build makes again.
+pub fn Marks.of(mut m: Marks, p: Places, path: str, dir: bool) -> Option<Mark> needs { Win } {
+    for k in m.known {
+        if is_within(path, k.path) && !(k.inside && same_path(path, k.path)) { return .Some(k.mark.clone()) }
+    }
+    if dir { m.folder(p, path) } else { m.folder(p, parent_of(path)) }
+}
+
+priv fn Marks.folder(mut m: Marks, p: Places, path: str) -> Option<Mark> needs { Win } {
+    if path.len() <= 3 { return .None }
+    if m.folders.lookup_str(path) is .Some(known) { return known }
+    // The outermost answer wins: what is in a cache is that cache.
+    let found = m.folder(p, parent_of(path))
+    if found is .None { found = made_again(p, path) }
+    let _ = m.folders.put(path.clone(), found.clone())
+    found
+}
+
+priv fn made_again(p: Places, path: str) -> Option<Mark> needs { Win } {
+    let name = name_of(path)
+    if refusal(p, path) is .Some(_) { return .None }
+    let app_data = is_within(path, p.local) || is_within(path, p.roaming)
+    if app_data {
+        if !is_chromium_cache(name) && name != "Cache" { return .None }
+        let one = Seen { spot: Spot { path: parent_of(path), depth: 0, tag: 0 }, entries: list_dir(parent_of(path)) ?? [] }
+        if !(one.has("Local State") || one.has("Preferences") || one.has("Code Cache")) { return .None }
+        if name == "Cache" && !is_dir(join(path, "Cache_Data")) { return .None }
+        // The profile folder that holds the lock is this one or up to two above.
+        let up = one.spot.path.clone()
+        let n: u64 = 0
+        while n < 3 {
+            if is_locked(join(up, "lockfile")) { return .Some(Mark { label: "${app_name(p, path)} cache, open now", safe: false }) }
+            up = parent_of(up)
+            n += 1
+        }
+        return .Some(Mark { label: "${app_name(p, path)} cache", safe: true })
+    }
+    if !may_be_leftover(name) || in_installed_app(p, path) { return .None }
+    let one = Seen { spot: Spot { path: parent_of(path), depth: 0, tag: 0 }, entries: list_dir(parent_of(path)) ?? [] }
+    let .Some(l) = leftover(one, name, path) else { return .None }
+    .Some(Mark { label: l.label, safe: l.ticked })
+}
+
+priv fn may_be_leftover(name: str) -> bool {
+    let all: Vec<str> = [
+        "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".angular", "target", ".venv", "venv", "build", ".gradle",
+        ".dart_tool", "obj", "bin", "library", "intermediate", "deriveddatacache", ".terraform", ".zig-cache", "zig-cache",
+    ]
+    all.contains(std.text.ascii_lower_str(name))
+}
+
+/// Whether purge would never look here: tools and apps keep packages they need in such places.
+priv fn in_installed_app(p: Places, path: str) -> bool {
+    let at = parent_of(path)
+    while at.len() > 3 && !same_path(at, p.home) {
+        if skip_in_projects(p, at, name_of(at)) { return true }
+        at = parent_of(at)
+    }
+    false
+}

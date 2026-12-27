@@ -1,0 +1,206 @@
+namespace leech
+
+pub const VERSION: str = "0.1.0"
+
+priv struct Choice { name: str, does: str }
+
+priv fn choices() -> Vec<Choice> {
+    [
+        Choice { name: "Clean", does: "Caches, logs and temporary files" },
+        Choice { name: "Uninstall", does: "Programs and what they leave behind" },
+        Choice { name: "Analyze", does: "See what fills a drive" },
+        Choice { name: "Status", does: "How this PC is doing" },
+        Choice { name: "Purge projects", does: "node_modules, target and other build folders" },
+        Choice { name: "Installers", does: "Old setup files in Downloads and on the desktop" },
+    ]
+}
+
+pub fn draw_menu(mut g: terminal.Grid, drives: Vec<leech.core.Drive>, cursor: u64, dry: bool) {
+    title(mut g, "Leech", if dry { "Preview, nothing is removed" } else { "" })
+    let y: u64 = 3
+    for d in drives {
+        drive_line(mut g, y, d, false)
+        y += 1
+    }
+    y += 1
+    let (x, w) = content(g)
+    let i: u64 = 0
+    for c in choices() {
+        let on = i == cursor
+        let back = if on { ROW } else { BACK }
+        if on { fill(mut g, x - std.num.min(x, 1), y, w + 2, 1, back) }
+        let _ = put(mut g, x, y, 18, c.name, ink_on(TEXT, back))
+        let _ = put(mut g, x + 18, y, w - std.num.min(w, 18), c.does, ink_on(SOFT, back))
+        y += 1
+        i += 1
+    }
+    hints(mut g, [hint("↑↓", "move"), hint("enter", "open"), hint("q", "quit")])
+}
+
+priv fn menu(mut u: Ui, app: App, roots: Vec<str>)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let cursor: u64 = 0
+    let last = choices().len() - 1
+    while true {
+        u.begin()
+        draw_menu(mut u.screen.grid, leech.core.drives(), cursor, app.dry)
+        u.show()
+        match u.key(5_000) {
+            .Quit | .Escape => { return }
+            .Up => { cursor = if cursor == 0 { last } else { cursor - 1 } }
+            .Down => { cursor = if cursor == last { 0 } else { cursor + 1 } }
+            .Char { code } => {
+                if code == 'q' { return }
+                if code == 'j' { cursor = std.num.min(cursor + 1, last) }
+                if code == 'k' && cursor > 0 { cursor -= 1 }
+            }
+            .Enter | .Right => {
+                let next: Next = match cursor {
+                    0 => scan_command(mut u, app, .Clean, roots),
+                    1 => uninstall_command(mut u, app),
+                    2 => analyze_command(mut u, app, .None),
+                    3 => status_command(mut u),
+                    4 => scan_command(mut u, app, .Purge, roots),
+                    _ => scan_command(mut u, app, .Installers, roots),
+                }
+                if next == Next.Exit { return }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv const HELP: str = "Leech finds what your PC can lose, and removes only what you confirm.
+
+  leech                  the menu
+  leech clean            caches, logs and temporary files
+  leech uninstall        programs and what they leave behind
+  leech analyze [path]   what fills a drive or a folder
+  leech status           how this PC is doing
+  leech purge            node_modules, target and other build folders
+  leech installers       old setup files in Downloads and on the desktop
+
+  leech history          what was removed
+  leech keep             edit the list of paths that must stay
+  leech projects         edit the list of folders purge looks in
+
+  -n, --dry-run          go through everything and remove nothing
+  -v, --version          the version
+
+When the output is not a terminal, clean, purge, installers, uninstall, analyze
+and status print a plain list. That way they never remove anything.
+"
+
+/// The folders purge looks in: the user's list, or every fixed drive.
+priv fn purge_roots(p: leech.core.Places) -> Vec<str> needs { leech.core.Win, std.sys.Fs, std.sys.Env } {
+    let own = leech.core.read_list(leech.core.projects_file(p.own))
+    if own.len() > 0 { return own }
+    [("${d.name}\\") for d in leech.core.drives()]
+}
+
+priv fn open_list(path: str, help: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, leech.core.Win } {
+    try { leech.core.prepare_list(path, help)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("leech: can't write $path")
+        return 1
+    } }
+    let _ = leech.core.launch(leech.core.CommandLine { program: "notepad.exe", args: "\"$path\"" }, false)
+    0
+}
+
+/// The elevated copy: does the numbered jobs and answers with a bit for each one that worked.
+priv fn admin_jobs(list: str) -> u8 needs { leech.core.Win, std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    let ok: u32 = 0
+    for text in list.split(",") {
+        let job = (std.num.parse_u64(text) ?? 0).to_u32()
+        let .Some(label) = leech.core.job_label(job) else {
+            std.sys.Stdio.eprintln("leech: there is no job \"$text\"")
+            continue
+        }
+        std.sys.Stdio.eprintln("$label...")
+        if leech.core.run_job(job) { ok |= 1u32 << job }
+    }
+    // Six jobs, bits 1 to 6: they fit an exit code.
+    ok.to_u8()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, leech.core.Win, std.tasks.PoolTasks } {
+        let words: Vec<str> = []
+        let dry = false
+        for a in std.os.args() {
+            if a == "-n" || a == "--dry-run" { dry = true }
+            else if a == "-h" || a == "--help" { words = ["help"] ; break }
+            else if a == "-v" || a == "--version" { words = ["version"] ; break }
+            else { words.push(a.clone()) }
+        }
+        let command = if words.len() > 0 { words[0].clone() } else { "" }
+        if command == "help" { return say(HELP) }
+        if command == "version" { return say("leech $VERSION\n") }
+        if command == "--admin-jobs" && words.len() == 2 { return admin_jobs(words[1]) }
+
+        let bare = leech.core.Places.find([])
+        let places = leech.core.Places.find(leech.core.read_list(leech.core.keep_file(bare.own)))
+        if command == "keep" { return open_list(leech.core.keep_file(places.own), "Paths Leech must never remove, one per line. %USERPROFILE% and friends work.") }
+        if command == "projects" { return open_list(leech.core.projects_file(places.own), "Folders leech purge looks in, one per line. Without any, it looks on every fixed drive.") }
+        if command == "history" {
+            let text = std.sys.Fs.read_text(leech.core.history_file(places.own)) ?? ""
+            return say(if text.is_empty() { "Nothing has been removed yet.\n" } else { history_text(text) })
+        }
+
+        let known: Vec<str> = ["", "clean", "uninstall", "analyze", "status", "purge", "installers"]
+        if !known.contains(command) || words.len() > (if command == "analyze" { 2u64 } else { 1u64 }) {
+            std.sys.Stdio.eprintln("leech: I don't know \"${std.text.join(words, " ")}\". Try: leech --help")
+            return 2
+        }
+        let start: Option<str> = .None
+        if command == "analyze" && words.len() == 2 {
+            let given = words[1].replace("/", "\\")
+            // "C:" alone means wherever the shell was on that drive.
+            if given.len() == 2 && given.ends_with(":") { given.push("\\") }
+            let whole = if std.path.is_fully_qualified_win(given) { given } else { leech.core.join(std.sys.cwd() ?? "", given) }
+            start = leech.core.resolve(std.path.normalize_in(.Windows, whole).replace("/", "\\"))
+            let found = if start is .Some(s) { leech.core.is_dir(s) } else { false }
+            if !found {
+                std.sys.Stdio.eprintln("leech: there is no folder ${words[1]}")
+                return 2
+            }
+        }
+        let roots = purge_roots(places)
+        let app = App { places, dry }
+
+        if !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(0) { return say(plain(app, command, start, roots)) }
+        let u = Ui.open()
+        if !u.host.is_tty() {
+            close(move u)
+            return say(plain(app, command, start, roots))
+        }
+        match command {
+            "clean" => { let _ = scan_command(mut u, app, .Clean, roots) }
+            "purge" => { let _ = scan_command(mut u, app, .Purge, roots) }
+            "installers" => { let _ = scan_command(mut u, app, .Installers, roots) }
+            "uninstall" => { let _ = uninstall_command(mut u, app) }
+            "analyze" => { let _ = analyze_command(mut u, app, start) }
+            "status" => { let _ = status_command(mut u) }
+            _ => menu(mut u, app, roots),
+        }
+        close(move u)
+        0
+    }
+}
+
+/// The log keeps exact bytes between tabs; people get columns.
+pub fn history_text(log: str) -> str {
+    let out = ""
+    for line in log.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let bytes = std.num.parse_u64(f[3]) ?? 0
+        out.push("${f[0]}  ${cell(if bytes > 0 { leech.core.size_text(bytes) } else { "" }, 8)}  ${f[2]}  ${f[4]}\n")
+    }
+    out
+}
+
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}

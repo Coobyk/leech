@@ -1,0 +1,89 @@
+/// What a scan offers to remove, whichever command found it.
+namespace leech.core
+
+@derive(Copy, Eq)
+pub enum Act {
+    /// Gone for good.
+    Delete,
+    /// Moved to the Recycle Bin.
+    Recycle,
+    /// Empties the Recycle Bin.
+    EmptyBin,
+    /// One of the fixed administrator jobs in `system.blood`.
+    System { job: u32 },
+}
+
+pub struct Item {
+    pub group: str,
+    pub label: str,
+    /// Shown under the list while the item is selected.
+    pub path: str,
+    pub note: str,
+    pub size: u64,
+    /// False when the size can only be read by an administrator.
+    pub size_known: bool,
+    /// Files here may share space with files elsewhere, so removing them can free less.
+    pub shared: bool,
+    pub newest: u64,
+    pub ticked: bool,
+    pub act: Act,
+    pub parts: Vec<Part>,
+}
+
+pub fn Item.new(group: str, label: str, path: str, act: Act) -> Item {
+    Item {
+        group: group.clone(), label: label.clone(), path: path.clone(), note: "", size: 0, size_known: true,
+        shared: false, newest: 0, ticked: true, act, parts: [],
+    }
+}
+
+/// Biggest first inside each group, groups in the order they first appear.
+pub fn sort_items(move items: Vec<Item>) -> Vec<Item> {
+    let groups: Vec<str> = []
+    for it in items { if !groups.contains(it.group) { groups.push(it.group.clone()) } }
+    items.sort_by { (a: Item, b: Item) -> Ordering =>
+        let ga = index_in(groups, a.group)
+        let gb = index_in(groups, b.group)
+        if ga != gb { ga.cmp(gb) } else { b.size.cmp(a.size) }
+    }
+    items
+}
+
+priv fn index_in(xs: Vec<str>, x: str) -> u64 {
+    let i: u64 = 0
+    while i < xs.len() && xs[i] != x { i += 1 }
+    i
+}
+
+/// `41.5 GB`, counted the way Explorer counts.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: Vec<str> = ["KB", "MB", "GB", "TB"]
+    let i: u64 = 0
+    let unit: u64 = 1024
+    while i < 3 && bytes / unit >= 1000 {
+        unit *= 1024
+        i += 1
+    }
+    let whole = bytes / unit
+    if whole >= 100 { return "$whole ${units[i]}" }
+    let tenth = (bytes % unit) * 10 / unit
+    "$whole.$tenth ${units[i]}"
+}
+
+pub fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "${grouped(n)} $many" } }
+
+/// `12 345`: digits in threes.
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    let pad = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${grouped(n / 1000)} $pad$rest"
+}
+
+/// `3 d`, `2 mo`: how long since the last change.
+pub fn age_text(newest: u64, now: u64) -> str {
+    if newest == 0 || newest > now { return "now" }
+    let days = (now - newest) / TICKS_PER_DAY
+    if days == 0 { "today" } else if days < 60 { "$days d" } else if days < 730 { "${days / 30} mo" } else { "${days / 365} y" }
+}

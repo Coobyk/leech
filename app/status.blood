@@ -1,0 +1,73 @@
+/// `leech status`: the PC right now, updated every second.
+namespace leech
+
+pub fn draw_status(mut g: terminal.Grid, s: leech.core.Sample) {
+    let minutes = s.uptime_ms / 60_000
+    title(mut g, "Status", "Up ${minutes / 1440} d ${(minutes / 60) % 24} h ${minutes % 60} min")
+    let (x, w) = content(g)
+    let _ = put(mut g, x, 3, w, verdict(s), ink(TEXT))
+    meter(mut g, 5, "Processor", s.cpu, 100, "${s.cpu}%", s.cpu >= 90)
+    meter(mut g, 6, "Memory", s.memory_used, s.memory_total, "${leech.core.size_text(s.memory_used)} of ${leech.core.size_text(s.memory_total)}", s.memory_used * 10 >= s.memory_total * 9)
+    let y: u64 = 7
+    if s.battery <= 100 {
+        meter(mut g, y, "Battery", s.battery.to_u64(), 100, "${s.battery}%${if s.plugged_in { ", charging" } else { "" }}", s.battery < 15 && !s.plugged_in)
+        y += 1
+    }
+    for d in s.drives {
+        let used = d.total - std.num.min(d.free, d.total)
+        meter(mut g, y, "Drive ${d.name}", used, d.total, "${leech.core.size_text(d.free)} free", d.free * 10 < d.total)
+        y += 1
+    }
+    y += 1
+    let _ = put(mut g, x, y, w, "Most memory", ink(SOFT))
+    for p in s.top {
+        y += 1
+        if y + 3 >= g.rows { break }
+        put_right(mut g, x + 10, y, leech.core.size_text(p.memory), ink(TEXT))
+        let _ = put(mut g, x + 12, y, w - std.num.min(w, 12), if p.count > 1 { "${p.name}, ${p.count} processes" } else { p.name.clone() }, ink(SOFT))
+    }
+    hints(mut g, [hint("esc", "back")])
+}
+
+priv fn meter(mut g: terminal.Grid, y: u64, name: str, part: u64, whole: u64, value: str, bad: bool) {
+    let (x, w) = content(g)
+    let track = std.num.min(w / 2, 40)
+    let _ = put(mut g, x, y, 11, name, ink(SOFT))
+    bar(mut g, x + 12, y, track, part, whole, if bad { BLOOD } else { SOFT }, BACK)
+    let _ = put(mut g, x + 14 + track, y, w - std.num.min(w, 14 + track), value, ink(TEXT))
+}
+
+/// The one thing worth knowing first.
+pub fn verdict(s: leech.core.Sample) -> str {
+    for d in s.drives {
+        if d.free * 20 < d.total { return "Drive ${d.name} is almost full. Start with: leech clean" }
+    }
+    if s.memory_used * 100 >= s.memory_total * 92 { return "Memory is almost full. Closing something from the list below helps most." }
+    for d in s.drives {
+        if d.free * 10 < d.total { return "Drive ${d.name} is getting full." }
+    }
+    if s.cpu >= 90 { return "The processor is busy." }
+    "All good."
+}
+
+pub fn status_command(mut u: Ui) -> Next needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win } {
+    let before = leech.core.cpu_mark()
+    let wait: u64 = 200
+    while true {
+        match u.key(wait) {
+            .Quit => { return .Exit }
+            .Escape => { return .Menu }
+            .Char { code } => { if code == 'q' { return .Menu } }
+            _ => {}
+        }
+        wait = 1000
+        let now = leech.core.cpu_mark()
+        if now.total == before.total { continue }
+        let s = leech.core.sample(before, now)
+        before = now
+        u.begin()
+        draw_status(mut u.screen.grid, s)
+        u.show()
+    }
+    .Menu
+}

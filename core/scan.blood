@@ -1,0 +1,408 @@
+/// The scans behind `clean`, `purge` and `installers`. Each finds items first, then measures them.
+/// `step` does a little work at a time so the screen stays alive and a key can stop it.
+namespace leech.core
+
+@derive(Copy, Eq)
+pub enum Mode { Clean, Purge, Installers }
+
+@derive(Copy, Eq)
+priv enum Phase { Finding, Measuring, Done }
+
+/// Where a measured folder belongs.
+@derive(Copy)
+priv struct Slot { item: u64, part: u64, node: u32, own: u64 }
+
+priv struct Project { path: str, newest: u64 }
+
+pub struct Scan {
+    pub mode: Mode,
+    pub items: Vec<Item>,
+    /// Apps left alone because they are open.
+    pub open_apps: Vec<str>,
+    pub looked: u64,
+    pub bytes: u64,
+    /// Items too small to be worth a row.
+    pub small: u64,
+    pub stopped: bool,
+    priv phase: Phase,
+    priv finder: Finder,
+    priv walk: Walk,
+    priv slots: Vec<Slot>,
+    priv projects: Vec<Project>,
+    priv started: u64,
+}
+
+pub const RECENT_DAYS: u64 = 7
+priv const TEMP_QUIET_DAYS: u64 = 2
+priv const SMALL: u64 = 1_048_576
+/// `Finder` tag: the app that owns this folder is running.
+priv const OPEN: u32 = 1
+
+pub fn Scan.start(mode: Mode, p: Places, purge_roots: Vec<str>) -> Scan needs { Win, std.tasks.Tasks } {
+    let s = Scan {
+        mode, items: [], open_apps: [], looked: 0, bytes: 0, small: 0, stopped: false, phase: .Finding,
+        finder: Finder.new(), walk: Walk.new(false), slots: [], projects: [], started: now_ticks(),
+    }
+    match mode {
+        .Clean => {
+            fixed_rules(mut s, p)
+            temp_files(mut s, p)
+            updaters(mut s, p)
+            s.finder.add(p.local, 0, 0)
+            s.finder.add(p.roaming, 0, 0)
+        }
+        .Purge => { for root in purge_roots { s.finder.add(root, 0, NO_PARENT) } }
+        .Installers => {
+            s.finder.add(p.downloads, 0, 0)
+            s.finder.add(p.desktop, 0, 0)
+        }
+    }
+    s
+}
+
+/// Does the next bit of work. False once the scan is finished.
+pub fn Scan.step(mut s: Scan, p: Places) -> bool needs { Win, std.tasks.Tasks } {
+    match s.phase {
+        .Finding => {
+            let seen = s.finder.next()
+            if seen.len() == 0 { s.phase = .Measuring }
+            for one in seen {
+                match s.mode {
+                    .Clean => chromium_caches(mut s, p, one),
+                    .Purge => project_leftovers(mut s, p, one),
+                    .Installers => installer_files(mut s, p, one),
+                }
+            }
+            s.looked = s.finder.looked
+        }
+        .Measuring => {
+            if !s.walk.step() { s.finish(p) }
+            s.looked = s.finder.looked + s.walk.seen_files
+            s.bytes = s.walk.seen_bytes
+        }
+        .Done => {}
+    }
+    s.phase != .Done
+}
+
+/// Ends early and keeps what is known so far.
+pub fn Scan.stop(mut s: Scan, p: Places) needs { Win } {
+    if s.phase != .Done {
+        s.stopped = true
+        s.finish(p)
+    }
+}
+
+pub fn Scan.measuring(s: Scan) -> bool { s.phase == .Measuring }
+
+/// Adds a path to an item and queues it to be measured.
+priv fn Scan.add_part(mut s: Scan, p: Places, item: u64, path: str, entry: Entry) -> bool needs { Win } {
+    let .Some(part) = part_of(p, path, entry.size) else { return false }
+    let at = s.items[item].parts.len()
+    s.items[item].parts.push(part)
+    if entry.dir {
+        let node = s.walk.add_root(path)
+        s.slots.push(Slot { item, part: at, node, own: entry.written })
+    } else {
+        s.items[item].size += entry.size
+        if entry.written > s.items[item].newest { s.items[item].newest = entry.written }
+    }
+    true
+}
+
+/// Whether a fixed rule already covers this path.
+priv fn Scan.has_path(s: Scan, path: str) -> bool {
+    for it in s.items {
+        if it.label == "Temporary files" { continue }
+        for part in it.parts { if is_within(path, part.path) { return true } }
+    }
+    false
+}
+
+/// The item with this group and label, made if it isn't there yet.
+priv fn Scan.item_for(mut s: Scan, group: str, label: str, path: str) -> u64 {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].group == group && s.items[i].label == label { return i }
+        i += 1
+    }
+    s.items.push(Item.new(group, label, path, .Delete))
+    i
+}
+
+priv fn Scan.app_is_open(mut s: Scan, name: str) {
+    if !s.open_apps.contains(name) { s.open_apps.push(name.clone()) }
+}
+
+priv fn fixed_rules(mut s: Scan, p: Places) needs { Win } {
+    let running = running_programs()
+    for r in rules() {
+        let hits = expand(p, r.path)
+        if hits.len() == 0 { continue }
+        if !r.program.is_empty() && running.contains(r.program) {
+            s.app_is_open(r.label)
+            continue
+        }
+        let shown = if r.path.ends_with("\\*") { parent_of(hits[0].path) } else { hits[0].path.clone() }
+        let at = s.item_for(r.group, r.label, shown)
+        s.items[at].ticked = r.ticked
+        s.items[at].note = r.note.clone()
+        s.items[at].shared = r.shared
+        for h in hits { let _ = s.add_part(p, at, h.path, h.entry) }
+    }
+}
+
+/// Each thing in the temp folder on its own: what changed in the last two days stays.
+priv fn temp_files(mut s: Scan, p: Places) needs { Win } {
+    let .Some(entries) = list_dir(p.temp) else { return }
+    let at = s.item_for(G_WINDOWS, "Temporary files", p.temp)
+    s.items[at].note = "Only what nothing has changed for 2 days."
+    for e in entries {
+        if e.link { continue }
+        if !e.dir && is_recent(e.written, s.started, TEMP_QUIET_DAYS) { continue }
+        let _ = s.add_part(p, at, join(p.temp, e.name), e)
+    }
+}
+
+/// Installers that app updaters (electron-updater) leave behind after an update.
+priv fn updaters(mut s: Scan, p: Places) needs { Win } {
+    for h in expand(p, "{local}\\*-updater") {
+        if !h.entry.dir || !(exists(join(h.path, "installer.exe")) || is_dir(join(h.path, "pending"))) { continue }
+        let at = s.item_for(G_APPS, "Finished app updates", p.local)
+        s.items[at].note = "Setup files that updaters kept after installing."
+        for name in ["installer.exe", "pending", "package.7z"] {
+            for x in expand(p, join(h.path, name)) {
+                // A fresh download may still be waiting for the app to close.
+                if name == "pending" && is_recent(x.entry.written, s.started, TEMP_QUIET_DAYS) { continue }
+                let _ = s.add_part(p, at, x.path, x.entry)
+            }
+        }
+    }
+}
+
+pub fn is_recent(written: u64, now: u64, days: u64) -> bool { written + days * TICKS_PER_DAY > now }
+
+/// Cache folders Chromium makes, in browsers and in every app built on it (Electron, WebView2).
+/// `Service Worker` is not one: sites keep offline data there.
+priv fn is_chromium_cache(name: str) -> bool {
+    let known: Vec<str> = [
+        "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache", "GrShaderCache", "ShaderCache",
+    ]
+    known.contains(name)
+}
+
+priv fn chromium_caches(mut s: Scan, p: Places, one: Seen) needs { Win } {
+    let dir = one.spot.path
+    let tag = one.spot.tag
+    if one.has("lockfile") && one.has("Local State") && is_locked(join(dir, "lockfile")) { tag = OPEN }
+    let chromium = one.has("Local State") || one.has("Preferences") || one.has("Code Cache")
+    for e in one.entries {
+        if !e.dir || e.link { continue }
+        let path = join(dir, e.name)
+        let cache = chromium && (is_chromium_cache(e.name) || (e.name == "Cache" && is_dir(join(path, "Cache_Data"))))
+        if cache {
+            let name = app_name(p, path)
+            if tag == OPEN { s.app_is_open(name) }
+            else if !s.has_path(path) {
+                let at = s.item_for(G_APPS, name, dir)
+                s.items[at].note = "Only its web cache. The app stays, with its settings and sign-ins."
+                let _ = s.add_part(p, at, path, e)
+            }
+        } else if one.spot.depth < 8 && !skip_in_appdata(one.spot.depth, e.name) {
+            s.finder.add(path, one.spot.depth + 1, tag)
+        }
+    }
+}
+
+priv fn skip_in_appdata(depth: u32, name: str) -> bool {
+    let anywhere: Vec<str> = ["node_modules", "Service Worker", "IndexedDB", "Extensions", "Local Storage", ".git"]
+    let top: Vec<str> = ["Temp", "npm-cache", "pnpm", "pnpm-cache", "uv", "pip", "go-build", "Package Cache", "ms-playwright", "NuGet", "Yarn"]
+    anywhere.contains(name) || (depth == 0 && top.contains(name))
+}
+
+/// The app a cache in AppData belongs to, from the first folder that says something.
+pub fn app_name(p: Places, path: str) -> str {
+    let base = if is_within(path, p.local) { p.local } else { p.roaming }
+    let names = path[base.len() + 1..].clone().split("\\")
+    let vendors: Vec<str> = ["Google", "Microsoft", "BraveSoftware", "Packages", "JetBrains", "NVIDIA Corporation", "Programs", "Discord"]
+    let i: u64 = if names.len() > 2 && vendors.contains(names[0]) { 1 } else { 0 }
+    let name = names[i].clone()
+    // Store apps carry their publisher's hash: `MSTeams_8wekyb3d8bbwe`.
+    if i == 1 && names[0] == "Packages" { name = name[0..(name.find("_") ?? name.len())].clone() }
+    match name {
+        "Olk" => "Outlook",
+        "SpotifyAB.SpotifyMusic" => "Spotify",
+        "MicrosoftWindows.Client.CBS" => "Windows search and widgets",
+        "Microsoft.WindowsStore" => "Microsoft Store",
+        "Microsoft.GamingServices" => "Gaming Services",
+        "Code" => "Visual Studio Code",
+        _ => name.clone(),
+    }
+}
+
+// Projects
+
+/// What a folder in a project is, when it is something a build can make again.
+priv struct Leftover { label: str, ticked: bool }
+
+priv fn leftover(one: Seen, name: str, path: str) -> Option<Leftover> needs { Win } {
+    let node = one.has("package.json")
+    match std.text.ascii_lower_str(name) {
+        "node_modules" => if node { made("npm packages", true) } else { .None },
+        ".next" => if node { made("Next.js build", true) } else { .None },
+        ".nuxt" => if node { made("Nuxt build", true) } else { .None },
+        ".svelte-kit" => if node { made("SvelteKit build", true) } else { .None },
+        ".turbo" => if node { made("Turborepo cache", true) } else { .None },
+        ".parcel-cache" => if node { made("Parcel cache", true) } else { .None },
+        ".angular" => if node { made("Angular cache", true) } else { .None },
+        "target" => if one.has("Cargo.toml") { made("Rust build", true) } else { .None },
+        ".venv" | "venv" => if exists(join(path, "pyvenv.cfg")) { made("Python environment", true) } else { .None },
+        "build" => if one.has("build.gradle") || one.has("build.gradle.kts") { made("Gradle build", true) }
+            else if one.has("pubspec.yaml") { made("Flutter build", true) } else { .None },
+        ".gradle" => if one.has("build.gradle") || one.has("build.gradle.kts") || one.has("settings.gradle") || one.has("settings.gradle.kts") { made("Gradle cache", true) } else { .None },
+        ".dart_tool" => if one.has("pubspec.yaml") { made("Dart cache", true) } else { .None },
+        "obj" => if one.has_ending(".csproj") || one.has_ending(".fsproj") || one.has_ending(".vbproj") { made(".NET build", true) } else { .None },
+        // People do keep things in bin.
+        "bin" => if one.has_ending(".csproj") || one.has_ending(".fsproj") || one.has_ending(".vbproj") { made(".NET output", false) } else { .None },
+        "library" => if one.has("Assets") && one.has("ProjectSettings") { made("Unity library", true) } else { .None },
+        "intermediate" => if one.has_ending(".uproject") { made("Unreal build", true) } else { .None },
+        "deriveddatacache" => if one.has_ending(".uproject") { made("Unreal derived data", true) } else { .None },
+        ".terraform" => if one.has_ending(".tf") { made("Terraform providers", true) } else { .None },
+        ".zig-cache" | "zig-cache" => if one.has("build.zig") { made("Zig cache", true) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn made(label: str, ticked: bool) -> Option<Leftover> { .Some(Leftover { label: label.clone(), ticked }) }
+
+priv fn is_project(one: Seen) -> bool {
+    for name in ["package.json", "Cargo.toml", ".git", "pyproject.toml", "requirements.txt", "build.gradle", "build.gradle.kts", "pubspec.yaml", "go.mod", "build.zig", "ProjectSettings"] {
+        if one.has(name) { return true }
+    }
+    one.has_ending(".sln") || one.has_ending(".slnx") || one.has_ending(".csproj") || one.has_ending(".uproject")
+}
+
+priv fn project_leftovers(mut s: Scan, p: Places, one: Seen) needs { Win } {
+    let dir = one.spot.path
+    // The tag is the outermost project around this folder: work anywhere in it keeps all of it fresh.
+    let project = one.spot.tag
+    if project == NO_PARENT && is_project(one) {
+        project = s.projects.len().to_u32()
+        s.projects.push(Project { path: dir.clone(), newest: 0 })
+    }
+    if project != NO_PARENT {
+        let at = project.to_u64()
+        for e in one.entries { if !e.dir && e.written > s.projects[at].newest { s.projects[at].newest = e.written } }
+        // Git touches its index on every add, commit and checkout.
+        if one.has(".git") {
+            for h in expand(p, join(dir, ".git\\index")) { if h.entry.written > s.projects[at].newest { s.projects[at].newest = h.entry.written } }
+        }
+    }
+    for e in one.entries {
+        if !e.dir || e.link { continue }
+        let path = join(dir, e.name)
+        if project != NO_PARENT {
+            if leftover(one, e.name, path) is .Some(l) {
+                let it = Item.new(s.projects[project.to_u64()].path, l.label, path, .Delete)
+                it.ticked = l.ticked
+                it.shared = l.label == "npm packages" && is_dir(join(path, ".pnpm"))
+                s.items.push(it)
+                let at = s.items.len() - 1
+                if !s.add_part(p, at, path, e) { let _ = s.items.pop() ?? Item.new("", "", "", .Delete) }
+                continue
+            }
+        }
+        if one.spot.depth < 9 && !skip_in_projects(p, path, e.name) { s.finder.add(path, one.spot.depth + 1, project) }
+    }
+}
+
+priv fn skip_in_projects(p: Places, path: str, name: str) -> bool {
+    let names: Vec<str> = ["node_modules", "AppData", "steamapps", "SteamLibrary", "XboxGames", "Epic Games", "$$Recycle.Bin", "$$RECYCLE.BIN", "Windows", "Windows.old", "WindowsApps"]
+    if name.starts_with(".") || name.starts_with("$$") || names.contains(name) { return true }
+    // An installed Electron app carries its own packages and needs them.
+    if path.ends_with("\\resources\\app") || name == "app.asar.unpacked" { return true }
+    for sealed in p.sealed { if same_path(path, sealed) { return true } }
+    same_path(path, p.program_data)
+}
+
+// Installers
+
+priv fn installer_files(mut s: Scan, p: Places, one: Seen) needs { Win } {
+    for e in one.entries {
+        if e.link { continue }
+        let path = join(one.spot.path, e.name)
+        if e.dir {
+            if one.spot.depth < 2 { s.finder.add(path, one.spot.depth + 1, 0) }
+            continue
+        }
+        let sure = installer_kind(e.name)
+        if sure == 0 { continue }
+        // Deeper down, and on the desktop, a plain .exe is a program somebody uses.
+        let loose = one.spot.depth > 0 || is_within(path, p.desktop)
+        if sure == 1 && loose && std.text.ascii_lower_str(e.name).ends_with(".exe") { continue }
+        let it = Item.new(if is_within(path, p.desktop) { "Desktop" } else { "Downloads" }, e.name, path, .Recycle)
+        it.ticked = sure == 2 && !is_recent(e.written, s.started, 30)
+        s.items.push(it)
+        let at = s.items.len() - 1
+        if !s.add_part(p, at, path, e) { let _ = s.items.pop() ?? Item.new("", "", "", .Delete) }
+    }
+}
+
+/// 2 for an installer, 1 for something that often is one, 0 for anything else.
+pub fn installer_kind(name: str) -> u32 {
+    let n = std.text.ascii_lower_str(name)
+    for ending in [".msi", ".msix", ".msixbundle", ".appx", ".appxbundle", ".msp", ".appinstaller"] { if n.ends_with(ending) { return 2 } }
+    if n.ends_with(".iso") || n.ends_with(".img") { return 1 }
+    if !n.ends_with(".exe") { return 0 }
+    for word in ["setup", "install"] { if n.contains(word) { return 2 } }
+    1
+}
+
+// Finishing
+
+priv fn Scan.finish(mut s: Scan, p: Places) needs { Win } {
+    s.walk.finish()
+    for slot in s.slots {
+        let node = slot.node.to_u64()
+        let size = s.walk.nodes[node].size
+        let newest = std.num.max(s.walk.nodes[node].newest, slot.own)
+        s.items[slot.item].parts[slot.part].size = size
+        s.items[slot.item].size += size
+        if newest > s.items[slot.item].newest { s.items[slot.item].newest = newest }
+        // In the temp folder a busy folder is dropped again. After an early stop nobody knows which are busy.
+        if s.items[slot.item].label == "Temporary files" && (s.stopped || is_recent(newest, s.started, TEMP_QUIET_DAYS)) {
+            s.items[slot.item].size -= size
+            s.items[slot.item].parts[slot.part].path = ""
+        }
+    }
+    if s.mode == .Purge {
+        for it in mut s.items {
+            for pr in s.projects { if pr.path == it.group { it.newest = pr.newest } }
+            if s.stopped || is_recent(it.newest, s.started, RECENT_DAYS) { it.ticked = false }
+        }
+    }
+    let all = std.mem.take(mut s.items)
+    for it in move all {
+        it.parts.retain { (part: Part) -> bool => !part.path.is_empty() }
+        if it.parts.len() == 0 { continue }
+        if it.size < SMALL {
+            if it.size > 0 { s.small += 1 }
+            continue
+        }
+        if it.label == "Temporary files" { it.newest = 0 }
+        s.items.push(it)
+    }
+    if s.mode == .Clean {
+        let (bytes, count) = bin_size()
+        if bytes > 0 {
+            let it = Item.new(G_BIN, "Recycle Bin", count_text(count, "item", "items"), .EmptyBin)
+            it.size = bytes
+            it.ticked = false
+            it.note = "You can't restore these afterwards."
+            s.items.push(it)
+        }
+        for it in move system_items(p) { s.items.push(it) }
+    }
+    s.items = sort_items(std.mem.take(mut s.items))
+    s.phase = .Done
+}

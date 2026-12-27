@@ -1,0 +1,110 @@
+/// What Leech must never touch. Every removal asks `refusal` first, whatever rule found the item.
+namespace leech.core
+
+/// The folders everything else is worked out from, all with links resolved.
+pub struct Places {
+    pub home: str,
+    pub local: str,
+    pub roaming: str,
+    pub low: str,
+    pub temp: str,
+    pub downloads: str,
+    pub desktop: str,
+    pub windows: str,
+    pub program_data: str,
+    /// Leech's own settings and history.
+    pub own: str,
+    /// Folders that hold other things: neither they nor anything above them may go.
+    pub anchors: Vec<str>,
+    /// Folders where nothing inside may go either.
+    pub sealed: Vec<str>,
+    /// Paths the user listed in keep.txt.
+    pub keep: Vec<str>,
+}
+
+pub fn same_path(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// Whether `path` is `dir` or somewhere below it.
+pub fn is_within(path: str, dir: str) -> bool {
+    let p = std.text.lower(path)
+    let d = std.text.lower(dir)
+    if d.is_empty() { return false }
+    if d.ends_with("\\") { p.starts_with(d) || "$p\\" == d } else { p == d || p.starts_with("$d\\") }
+}
+
+/// Whether this is a plain absolute path on a drive: `C:\one\two`, with no tricks in it.
+pub fn is_plain_path(path: str) -> bool {
+    let n = path.len()
+    if n < 4 { return false }
+    let drive = std.text.ascii_lower(path.byte(0))
+    if drive < 'a' || drive > 'z' || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    for part in path[3..].clone().split("\\") {
+        if part.is_empty() || part == "." || part == ".." || part.contains(":") || part.contains("/") || part.contains("*") || part.contains("?") {
+            return false
+        }
+        if part.ends_with(" ") || part.ends_with(".") { return false }
+    }
+    true
+}
+
+/// Why this path must stay, or `None` when it may go.
+pub fn refusal(p: Places, path: str) -> Option<str> {
+    if !is_plain_path(path) { return .Some("not a plain path on a drive") }
+    for a in p.anchors {
+        if is_within(a, path) { return .Some("holds other important folders") }
+    }
+    for s in p.sealed {
+        if is_within(path, s) { return .Some("belongs to Windows or an installed program") }
+    }
+    for k in p.keep {
+        if is_within(path, k) || is_within(k, path) { return .Some("on your keep list") }
+    }
+    if is_within(path, p.own) { return .Some("Leech's own files") }
+    .None
+}
+
+priv fn env_dir(name: str, fallback: str) -> str needs { Win, std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? fallback.clone()
+    resolve(raw) ?? raw
+}
+
+/// A folder the user may have moved, from where Explorer keeps it.
+priv fn shell_dir(name: str, fallback: str) -> str needs { Win } {
+    let raw = reg_text(HKCU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", name) ?? fallback.clone()
+    resolve(raw) ?? raw
+}
+
+pub fn Places.find(keep: Vec<str>) -> Places needs { Win, std.sys.Env } {
+    let home = env_dir("USERPROFILE", "")
+    let local = env_dir("LOCALAPPDATA", join(home, "AppData\\Local"))
+    let roaming = env_dir("APPDATA", join(home, "AppData\\Roaming"))
+    let low = join(home, "AppData\\LocalLow")
+    let temp = env_dir("TEMP", join(local, "Temp"))
+    let windows = env_dir("SystemRoot", "C:\\Windows")
+    let program_data = env_dir("ProgramData", "C:\\ProgramData")
+    let downloads = shell_dir("{374DE290-123F-4565-9164-39C4925E467B}", join(home, "Downloads"))
+    let desktop = shell_dir("Desktop", join(home, "Desktop"))
+    let own = join(local, "Leech")
+    let anchors: Vec<str> = [
+        home.clone(), local.clone(), roaming.clone(), low.clone(), temp.clone(), downloads.clone(), desktop.clone(),
+        shell_dir("Personal", join(home, "Documents")), shell_dir("My Pictures", join(home, "Pictures")),
+        shell_dir("My Music", join(home, "Music")), shell_dir("My Video", join(home, "Videos")),
+        shell_dir("Favorites", join(home, "Favorites")), join(home, "Saved Games"), join(home, "OneDrive"),
+        join(home, ".ssh"), join(home, ".gnupg"), join(local, "Programs"), join(local, "Packages"), join(local, "Microsoft"),
+        join(roaming, "Microsoft"), program_data.clone(),
+    ]
+    let sealed: Vec<str> = [
+        windows.clone(), env_dir("ProgramFiles", "C:\\Program Files"), env_dir("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+        join(program_data, "Microsoft"), join(program_data, "Package Cache"), join(local, "Package Cache"),
+        join(roaming, "Microsoft\\Credentials"), join(roaming, "Microsoft\\Protect"), join(local, "Microsoft\\Credentials"),
+        join(home, ".ssh"), join(home, ".gnupg"),
+    ]
+    let i: u64 = 0
+    while i < 26 {
+        let letter = std.text.from_utf8([('a' + i.to_u8())]) ?? "c"
+        for name in ["System Volume Information", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "BOOTNXT", "Boot", "EFI", "Recovery"] { sealed.push("$letter:\\$name") }
+        sealed.push("$letter:\\$$Recycle.Bin")
+        i += 1
+    }
+    Places { home, local, roaming, low, temp, downloads, desktop, windows, program_data, own, anchors, sealed, keep: keep.clone() }
+}

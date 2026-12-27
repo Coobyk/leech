@@ -1,0 +1,240 @@
+/// The steps every removing command goes through: scan, choose, confirm, remove, result.
+namespace leech
+
+pub struct App {
+    pub places: leech.core.Places,
+    pub dry: bool,
+}
+
+/// How a screen ended: back to the menu, or out of Leech.
+@derive(Copy, Eq)
+pub enum Next { Menu, Exit }
+
+pub fn draw_working(mut g: terminal.Grid, name: str, doing: str, detail: str, part: u64, whole: u64) {
+    title(mut g, name, "")
+    let (x, w) = content(g)
+    let _ = put(mut g, x, 4, w, doing, ink(TEXT))
+    if whole > 0 { bar(mut g, x, 6, std.num.min(w, 48), part, whole, BLOOD, BACK) }
+    let _ = put_path(mut g, x, if whole > 0 { 8 } else { 5 }, w, detail, ink(SOFT))
+}
+
+/// Scans with the count on screen. `None` when the user left.
+priv fn run_scan(mut u: Ui, app: App, mode: leech.core.Mode, name: str, roots: Vec<str>) -> Option<leech.core.Scan>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks }
+{
+    u.begin()
+    draw_working(mut u.screen.grid, name, "Looking for things to remove", "", 0, 0)
+    u.show()
+    let s = leech.core.Scan.start(mode, app.places, roots)
+    let drawn: u64 = 0
+    while s.step(app.places) {
+        let now = std.perf.now_ns()
+        if now - drawn < 60_000_000 { continue }
+        drawn = now
+        u.begin()
+        let doing = if s.measuring() { "Measuring what was found" } else { "Looking for things to remove" }
+        let count = if s.measuring() { "${leech.core.grouped(s.looked)} files, ${leech.core.size_text(s.bytes)}" } else { "${leech.core.grouped(s.looked)} folders" }
+        draw_working(mut u.screen.grid, name, doing, count, 0, 0)
+        hints(mut u.screen.grid, [hint("enter", "stop and use what's found"), hint("esc", "back")])
+        u.show()
+        match u.key(0) {
+            .Escape | .Quit => { return .None }
+            .Char { code } => { if code == 'q' { return .None } }
+            .Enter => { s.stop(app.places) }
+            _ => {}
+        }
+    }
+    .Some(s)
+}
+
+/// One sentence per way things go, so nobody mixes up "deleted" and "in the bin".
+pub fn confirm_lines(items: Vec<leech.core.Item>, dry: bool) -> Vec<str> {
+    let gone = Total {}
+    let binned = Total {}
+    let jobs: Vec<str> = []
+    let out: Vec<str> = []
+    let bin = false
+    for it in items {
+        if !it.ticked { continue }
+        match it.act {
+            .Delete => { gone.count += 1; gone.size += it.size }
+            .Recycle => { binned.count += 1; binned.size += it.size }
+            .EmptyBin => { bin = true }
+            .System { .. } => { jobs.push(it.label.clone()) }
+        }
+    }
+    if gone.count > 0 { out.push("Deleted for good: ${leech.core.count_text(gone.count, "item", "items")}, ${leech.core.size_text(gone.size)}.") }
+    if binned.count > 0 { out.push("Moved to the Recycle Bin: ${leech.core.count_text(binned.count, "item", "items")}, ${leech.core.size_text(binned.size)}. Space is free once you empty it.") }
+    if bin { out.push("The Recycle Bin is emptied. You can't restore what is in it now.") }
+    if jobs.len() > 0 { out.push("As administrator: ${std.text.join(jobs, ", ")}. Windows asks for your permission.") }
+    if dry { out.push("This is a preview, so nothing is removed.") }
+    out
+}
+
+pub fn draw_ask(mut g: terminal.Grid, name: str, question: str, lines: Vec<str>, yes: str) {
+    title(mut g, name, "")
+    let (x, w) = content(g)
+    let _ = put(mut g, x, 4, w, question, ink(BLOOD))
+    let y: u64 = 6
+    for line in lines { y = paragraph(mut g, x, y, w, line, ink(TEXT)) + 1 }
+    hints(mut g, [hint("enter", yes), hint("esc", "back to the list")])
+}
+
+/// The last question before anything happens. Only enter means yes.
+pub fn ask(mut u: Ui, name: str, question: str, lines: Vec<str>, yes: str) -> ListEnd needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    while true {
+        u.begin()
+        draw_ask(mut u.screen.grid, name, question, lines, yes)
+        u.show()
+        match u.key(60_000) {
+            .Quit => { return .Quit }
+            .Escape => { return .Back }
+            .Char { code } => { if code == 'q' { return .Back } }
+            .Enter => { return .Continue }
+            _ => {}
+        }
+    }
+    .Back
+}
+
+/// Wraps text at spaces. Answers the line after it.
+pub fn paragraph(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, style: terminal.Style) -> u64 {
+    let line = ""
+    let at = y
+    for word in text.split(" ") {
+        if !line.is_empty() && line.str_width() + 1 + word.str_width() > w {
+            let _ = put(mut g, x, at, w, line, style)
+            at += 1
+            line = ""
+        }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    let _ = put(mut g, x, at, w, line, style)
+    at + 1
+}
+
+/// Shows a message and waits for a key. True when the user wants out of Leech.
+pub fn message(mut u: Ui, name: str, head: str, lines: Vec<str>, key_does: str) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    while true {
+        u.begin()
+        title(mut u.screen.grid, name, "")
+        let (x, w) = content(u.screen.grid)
+        let _ = put(mut u.screen.grid, x, 4, w, head, ink(TEXT))
+        let y: u64 = 6
+        for line in lines { y = paragraph(mut u.screen.grid, x, y, w, line, ink(SOFT)) }
+        hints(mut u.screen.grid, [hint("enter", key_does)])
+        u.show()
+        match u.key(60_000) {
+            .Quit => { return true }
+            .Enter | .Escape | .Char { .. } => { return false }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Choose, confirm, remove. `about` is the line under the title.
+pub fn choose_and_remove(mut u: Ui, app: App, name: str, command: str, mut items: Vec<leech.core.Item>, about: str) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    while true {
+        match run_list(mut u, name, mut items, about) {
+            .Quit => { return .Exit }
+            .Back => { return .Menu }
+            .Continue => {}
+        }
+        let size = leech.core.size_text(ticked_total(items).size)
+        match ask(mut u, name, "Remove $size?", confirm_lines(items, app.dry), if app.dry { "preview" } else { "remove" }) {
+            .Quit => { return .Exit }
+            .Back => {}
+            .Continue => { break }
+        }
+    }
+    remove_ticked(mut u, app, name, command, items)
+}
+
+priv fn remove_ticked(mut u: Ui, app: App, name: str, command: str, items: Vec<leech.core.Item>) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let total = ticked_total(items)
+    if app.dry {
+        return if message(mut u, name, "Preview: ${leech.core.size_text(total.size)} in ${leech.core.count_text(total.count, "item", "items")} would go.", ["Nothing was removed."], "back to the menu") { .Exit } else { .Menu }
+    }
+    let done = leech.core.Removed {}
+    let binned: u64 = 0
+    let jobs: Vec<u32> = []
+    let nth: u64 = 0
+    let stopped = false
+    for it in items {
+        if !it.ticked { continue }
+        if it.act is .System { job } { jobs.push(job); continue }
+        u.begin()
+        draw_working(mut u.screen.grid, name, "Removing ${it.label}", "${nth + 1} of ${total.count - total.admin}", nth, total.count - total.admin)
+        hints(mut u.screen.grid, [hint("esc", "stop after this one")])
+        u.show()
+        let r = leech.core.remove_item(app.places, command, it)
+        if it.act == leech.core.Act.Recycle { binned += r.bytes; done.kept += r.kept } else { done.add(r) }
+        nth += 1
+        let k = u.key(0)
+        if (k is .Escape) || (k is .Quit) { stopped = true; break }
+    }
+
+    let lines: Vec<str> = []
+    if binned > 0 { lines.push("${leech.core.size_text(binned)} moved to the Recycle Bin. Empty it to get the space back.") }
+    if done.kept > 0 { lines.push("${leech.core.count_text(done.kept, "file", "files")} stayed: in use, changed since the scan, or protected.") }
+    if stopped { lines.push("Stopped before the rest.") }
+    if jobs.len() > 0 && !stopped {
+        u.begin()
+        draw_working(mut u.screen.grid, name, "Waiting for the administrator window", "Windows asks for your permission first.", 0, 0)
+        u.show()
+        let before = leech.core.free_bytes()
+        match leech.core.run_as_admin(jobs) {
+            .None => { lines.push("The administrator jobs did not run, because permission was not given.") }
+            .Some(ok) => {
+                for job in jobs {
+                    let label = leech.core.job_label(job) ?? "Job"
+                    let worked = (ok & (1u32 << job)) != 0
+                    lines.push(if worked { "$label: done." } else { "$label: did not finish." })
+                    leech.core.log_removed(app.places.own, command, if worked { "administrator" } else { "failed" }, 0, label)
+                }
+                let after = leech.core.free_bytes()
+                if after > before { done.bytes += after - before }
+            }
+        }
+    }
+    lines.push("Everything removed is written down in: leech history")
+    let head = if done.bytes > 0 || binned == 0 { "${leech.core.size_text(done.bytes)} freed." } else { "Done." }
+    if message(mut u, name, head, lines, "back to the menu") { .Exit } else { .Menu }
+}
+
+pub fn scan_command(mut u: Ui, app: App, mode: leech.core.Mode, roots: Vec<str>) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let name = mode_name(mode)
+    let .Some(s) = run_scan(mut u, app, mode, name, roots) else { return .Menu }
+    let items = s.items.clone()
+    if items.len() == 0 {
+        return if message(mut u, name, "Nothing to remove.", ["No item here is bigger than 1 MB."], "back to the menu") { .Exit } else { .Menu }
+    }
+    choose_and_remove(mut u, app, name, command_name(mode), mut items, about_scan(s))
+}
+
+pub fn mode_name(m: leech.core.Mode) -> str {
+    match m { .Clean => "Clean", .Purge => "Purge projects", .Installers => "Installers" }
+}
+
+pub fn command_name(m: leech.core.Mode) -> str {
+    match m { .Clean => "clean", .Purge => "purge", .Installers => "installers" }
+}
+
+/// What the user should know about this list before trusting it.
+pub fn about_scan(s: leech.core.Scan) -> str {
+    let parts: Vec<str> = []
+    if s.stopped { parts.push("Stopped early, so sizes can be too low.") }
+    if s.open_apps.len() > 0 { parts.push("Open, so skipped: ${std.text.join(s.open_apps, ", ")}.") }
+    if s.mode == leech.core.Mode.Purge && s.stopped { parts.push("Nothing is ticked, because recent work can be missed.") }
+    else if s.mode == leech.core.Mode.Purge { parts.push("Projects you changed in the last 7 days start unticked.") }
+    if s.mode == leech.core.Mode.Installers { parts.push("Newer than 30 days starts unticked. All of it goes to the Recycle Bin.") }
+    std.text.join(parts, " ")
+}

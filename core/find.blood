@@ -1,0 +1,57 @@
+/// A folder search that looks at whole listings and only goes where its caller tells it to.
+namespace leech.core
+
+pub struct Spot {
+    pub path: str,
+    pub depth: u32,
+    /// A number the caller passes down from folder to folder.
+    pub tag: u32,
+}
+
+pub struct Seen { pub spot: Spot, pub entries: Vec<Entry> }
+
+pub struct Finder { pub pending: Vec<Spot>, pub looked: u64, priv batch: u64 }
+
+pub fn Finder.new() -> Finder { Finder { pending: [], looked: 0, batch: 64 } }
+
+pub fn Finder.add(mut f: Finder, path: str, depth: u32, tag: u32) {
+    f.pending.push(Spot { path: path.clone(), depth, tag })
+}
+
+/// Lists the next batch of folders on all cores. Empty when the search is over.
+pub fn Finder.next(mut f: Finder) -> Vec<Seen> needs { Win, std.tasks.Tasks } {
+    let batch: Vec<Spot> = []
+    while batch.len() < f.batch {
+        try { batch.push(f.pending.pop()?) } catch { std.NotFound { .. } => break }
+    }
+    let out: Vec<Seen> = []
+    if batch.len() == 0 { return out }
+    let started = std.perf.now_ns()
+    let lists = std.tasks.par_map_dynamic<Spot, Option<Vec<Entry>>>(batch, 4) { s => list_dir(s.path) }
+    f.batch = next_batch(f.batch, std.perf.now_ns() - started)
+    f.looked += batch.len()
+    let i: u64 = 0
+    for listing in move lists {
+        if move listing is .Some(entries) { out.push(Seen { spot: batch[i].clone(), entries }) }
+        i += 1
+    }
+    out
+}
+
+/// Grows batches on a fast disk and shrinks them on a slow one, so progress shows and a key press
+/// is answered within about a tenth of a second.
+pub fn next_batch(now: u64, took_ns: u64) -> u64 {
+    if took_ns > 120_000_000 { std.num.max(now / 2, 16) }
+    else if took_ns < 40_000_000 { std.num.min(now * 2, 4096) }
+    else { now }
+}
+
+pub fn Seen.has(s: Seen, name: str) -> bool {
+    for e in s.entries { if std.text.eq_ignore_ascii_case(e.name, name) { return true } }
+    false
+}
+
+pub fn Seen.has_ending(s: Seen, ending: str) -> bool {
+    for e in s.entries { if std.text.ascii_lower_str(e.name).ends_with(ending) { return true } }
+    false
+}

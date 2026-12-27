@@ -1,0 +1,184 @@
+/// Ways to look at one finished walk: biggest files, what grew, old things, kinds of files.
+namespace leech.core
+
+pub const KINDS: u64 = 10
+
+pub fn kind_name(k: u64) -> str {
+    let names: Vec<str> = ["Video", "Pictures", "Music and sound", "Documents", "Archives", "Programs", "Code and text", "Game data", "Disk images", "Everything else"]
+    if k < names.len() { names[k].clone() } else { "" }
+}
+
+/// Which kind a file is, by the end of its name.
+pub fn file_kind(name: str) -> u64 {
+    let dot = std.text.rfind(name, ".") ?? std.u64.MAX
+    if dot == std.u64.MAX || name.len() - dot > 12 { return 9 }
+    let ending = std.text.ascii_lower_str(name[dot + 1..].clone())
+    match ending {
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "mpg" | "mpeg" | "flv" | "m2ts" => 0,
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "bmp" | "tif" | "tiff" | "svg" | "psd" | "raw" | "cr2" | "nef" | "arw" | "dng" | "avif" => 1,
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "wma" | "opus" | "aiff" => 2,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "epub" | "rtf" | "blend" | "fig" => 3,
+        "zip" | "7z" | "rar" | "gz" | "tar" | "xz" | "bz2" | "zst" | "tgz" | "cab" => 4,
+        "exe" | "dll" | "msi" | "msix" | "sys" | "pdb" | "lib" | "ocx" | "node" | "pyd" | "asar" | "jar" | "appx" => 5,
+        "js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "map" | "json" | "py" | "rs" | "go" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "html" | "css" | "md" | "txt" | "log" | "xml" | "yml" | "yaml" | "blood" | "csv" => 6,
+        "pak" | "vpk" | "uasset" | "ucas" | "utoc" | "bsa" | "ba2" | "rpf" | "wad" | "bundle" | "assets" | "ress" | "dds" | "bnk" | "wem" | "bgl" | "forge" | "cas" => 7,
+        "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow2" | "avhdx" | "wim" | "esd" => 8,
+        _ => 9,
+    }
+}
+
+/// One line in any view of a walk.
+pub struct Found {
+    pub name: str,
+    pub path: str,
+    pub size: u64,
+    pub written: u64 = 0,
+    pub dir: bool = false,
+    pub link: bool = false,
+    /// This folder's node, or `NO_PARENT` for a file.
+    pub node: u32 = NO_PARENT,
+    /// The node of the folder this is in.
+    pub parent: u32 = NO_PARENT,
+    pub ticked: bool = false,
+    /// Shown for information: it can't be ticked.
+    pub fixed: bool = false,
+    pub grew: u64 = 0,
+    pub note: str = "",
+    /// Whether `note` says this can go without a loss.
+    pub safe: bool = false,
+    /// Copies of one file share a number above 0.
+    pub twins: u32 = 0,
+}
+
+priv const LONGEST: u64 = 500
+
+/// For every node, whether it is `node` or somewhere under it.
+pub fn scope_of(w: Walk, node: u32) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        let p = w.nodes[i].parent
+        out.push(i == node.to_u64() || (p != NO_PARENT && out[p.to_u64()]))
+        i += 1
+    }
+    out
+}
+
+pub fn found_file(w: Walk, f: FileRef) -> Found {
+    Found { name: f.name.clone(), path: join(w.path_of(f.node), f.name), size: f.size, written: f.written, parent: f.node }
+}
+
+priv fn found_dir(w: Walk, i: u64) -> Found {
+    Found { name: w.nodes[i].name.clone(), path: w.path_of(i.to_u32()), size: w.nodes[i].size, written: w.nodes[i].newest, dir: true, node: i.to_u32(), parent: w.nodes[i].parent }
+}
+
+/// The biggest files under a folder, of one kind when `kind` is below [[KINDS]].
+pub fn biggest(w: Walk, node: u32, kind: u64) -> Vec<Found> {
+    let inside = scope_of(w, node)
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.files.len() {
+        if !w.files[i].dir_link && inside[w.files[i].node.to_u64()] && (kind >= KINDS || file_kind(w.files[i].name) == kind) { at.push(i) }
+        i += 1
+    }
+    at.sort_by { (a: u64, b: u64) -> Ordering => w.files[b].size.cmp(w.files[a].size) }
+    [found_file(w, w.files[k]) for k in at[0..std.num.min(at.len(), LONGEST)]]
+}
+
+pub const OLD_SIZE: u64 = 1_073_741_824
+pub const OLD_DAYS: u64 = 365
+
+/// Files and whole folders of at least 1 GB where nothing changed for a year.
+/// What Leech refuses to remove is left out.
+pub fn old_and_big(w: Walk, p: Places, node: u32, now: u64) -> Vec<Found> {
+    let inside = scope_of(w, node)
+    let out: Vec<Found> = []
+    // Whether a folder, or one above it, is listed already.
+    let taken: Vec<bool> = []
+    let i: u64 = 0
+    while i < w.nodes.len() {
+        let up = w.nodes[i].parent
+        let t = up != NO_PARENT && taken[up.to_u64()]
+        if !t && inside[i] && i != node.to_u64() && w.nodes[i].size >= OLD_SIZE && !is_recent(w.nodes[i].newest, now, OLD_DAYS) {
+            let f = found_dir(w, i)
+            if refusal(p, f.path) is .None { t = true; out.push(f) }
+        }
+        taken.push(t)
+        i += 1
+    }
+    for f in w.files {
+        if f.dir_link || f.size < OLD_SIZE || !inside[f.node.to_u64()] || taken[f.node.to_u64()] || is_recent(f.written, now, OLD_DAYS) { continue }
+        let one = found_file(w, f)
+        if refusal(p, one.path) is .None { out.push(one) }
+    }
+    out.sort_by { (a: Found, b: Found) -> Ordering => b.size.cmp(a.size) }
+    out
+}
+
+/// Bytes per kind of file under a folder, biggest first. `twins` holds the kind plus one.
+pub fn by_kind(w: Walk, node: u32) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let k: u64 = 0
+    while k < KINDS {
+        let size = w.kinds[node.to_u64() * KINDS + k]
+        if size > 0 { out.push(Found { name: kind_name(k), path: "", size, fixed: true, twins: k.to_u32() + 1 }) }
+        k += 1
+    }
+    out.sort_by { (a: Found, b: Found) -> Ordering => b.size.cmp(a.size) }
+    out
+}
+
+/// Takes what is gone from the disk out of the walk, and measures again what stayed in part.
+pub fn Walk.forget(mut w: Walk, r: Found) needs { Win, std.tasks.Tasks } {
+    let left = exists(r.path)
+    if !r.dir && left { return }
+    let size: u64 = 0
+    let old: Vec<u64> = []
+    let new: Vec<u64> = []
+    let k: u64 = 0
+    while k < KINDS { old.push(0); new.push(0); k += 1 }
+    if r.dir {
+        let at = r.node.to_u64()
+        k = 0
+        while k < KINDS && w.detailed { old[k] = w.kinds[at * KINDS + k]; k += 1 }
+        w.nodes[at].parent = NO_PARENT
+        let gone = scope_of(w, r.node)
+        w.files.retain { (f: FileRef) -> bool => !gone[f.node.to_u64()] }
+        if left {
+            let again = Walk.detailed(w.min_file)
+            let _ = again.add_root(r.path)
+            while again.step() {}
+            again.finish()
+            size = again.nodes[0].size
+            k = 0
+            while k < KINDS { new[k] = again.kinds[k]; k += 1 }
+            let base = w.nodes.len().to_u32()
+            for n in again.nodes {
+                let one = n.clone()
+                if one.parent == NO_PARENT { one.parent = r.parent; one.name = r.name.clone() } else { one.parent += base }
+                w.nodes.push(one)
+            }
+            for x in again.kinds { if w.detailed { w.kinds.push(x) } }
+            for f in again.files {
+                let one = f.clone()
+                one.node += base
+                w.files.push(one)
+            }
+        }
+    } else {
+        old[file_kind(r.name)] = r.size
+        w.files.retain { (f: FileRef) -> bool => f.node != r.parent || f.name != r.name }
+    }
+    let at = r.parent
+    while at != NO_PARENT {
+        let i = at.to_u64()
+        w.nodes[i].size = w.nodes[i].size - std.num.min(r.size, w.nodes[i].size) + size
+        k = 0
+        while k < KINDS && w.detailed {
+            let was = w.kinds[i * KINDS + k]
+            w.kinds[i * KINDS + k] = was - std.num.min(old[k], was) + new[k]
+            k += 1
+        }
+        at = w.nodes[i].parent
+    }
+}

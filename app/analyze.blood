@@ -1,0 +1,601 @@
+/// `leech analyze`: what fills a drive. It reads the drive once, and every view works from that.
+namespace leech
+
+/// The seven ways to look at a scan, in the order tab goes through them.
+@derive(Copy, Eq)
+pub enum View { Folders, Biggest, Grew, Old, Copies, Kinds, Tips }
+
+priv fn views() -> Vec<View> { [.Folders, .Biggest, .Grew, .Old, .Copies, .Kinds, .Tips] }
+
+priv fn view_name(v: View) -> str {
+    match v { .Folders => "Folders", .Biggest => "Biggest files", .Grew => "What grew", .Old => "Old and big", .Copies => "Duplicates", .Kinds => "Kinds", .Tips => "Windows tips" }
+}
+
+/// Whether the view lists things from anywhere below, so each line needs its path.
+priv fn is_deep(v: View) -> bool { v == .Biggest || v == .Grew || v == .Old || v == .Copies }
+
+/// Everything in one folder, biggest first: folders from the scan, files straight from the disk.
+pub fn rows_of(w: leech.core.Walk, node: u32) -> Vec<leech.core.Found> needs { leech.core.Win } {
+    let out: Vec<leech.core.Found> = []
+    let dir = w.path_of(node)
+    let i = node.to_u64() + 1
+    while i < w.nodes.len() {
+        if w.nodes[i].parent == node {
+            out.push(leech.core.Found { name: w.nodes[i].name.clone(), path: leech.core.join(dir, w.nodes[i].name), size: w.nodes[i].size, written: w.nodes[i].newest, dir: true, node: i.to_u32(), parent: node })
+        }
+        i += 1
+    }
+    for e in leech.core.list_dir(dir) ?? [] {
+        if !e.dir || e.link { out.push(leech.core.Found { name: e.name.clone(), path: leech.core.join(dir, e.name), size: e.size, written: e.written, link: e.link, parent: node }) }
+    }
+    out.sort_by { (a: leech.core.Found, b: leech.core.Found) -> Ordering => b.size.cmp(a.size) }
+    out
+}
+
+/// What the question at the bottom is about to do.
+@derive(Copy, Eq)
+pub enum Asking { Nothing, Recycle, Delete }
+
+/// Everything on the screen besides the rows.
+pub struct Look {
+    pub path: str,
+    pub total: u64,
+    /// The drive this is on. Its total is 0 when unknown.
+    pub drive: leech.core.Drive,
+    /// Whether this is the drive itself, so the strip also shows free space.
+    pub whole: bool,
+    pub view: View = .Folders,
+    /// What the strip is made of: the folders here, or the kinds of files.
+    pub parts: Vec<leech.core.Found>,
+    pub empty: str = "This folder is empty.",
+    pub now: u64 = 0,
+    /// A line above `foot`: the selected path, or how to do a tip.
+    pub detail: str = "",
+    pub foot: str,
+    pub asking: Asking,
+}
+
+// The five biggest get a colour of their own, in the strip and beside their name.
+priv fn key_color(i: u64) -> u32 {
+    let keys: Vec<u32> = [0xE5534B, 0xE8954A, 0xE9C24A, 0x5FAE62, 0x4A86F0]
+    if i < keys.len() { keys[i] } else { SOFT }
+}
+
+/// Used space on a drive that no row accounts for.
+priv fn unread(l: Look) -> u64 {
+    if !l.whole { return 0 }
+    let used = l.drive.total - std.num.min(l.drive.free, l.drive.total)
+    used - std.num.min(used, l.total)
+}
+
+/// The colour of each mark in the strip: the rows in order, then what was not read, then free space.
+pub fn strip(marks: u64, rows: Vec<leech.core.Found>, cursor: u64, dark: u64, free: u64) -> Vec<u32> {
+    let whole = dark + free
+    for r in rows { whole += r.size }
+    let out: Vec<u32> = []
+    if whole == 0 { return out }
+    let row: u64 = 0
+    let end = if rows.len() > 0 { rows[0].size } else { 0 }
+    let i: u64 = 0
+    while i < marks {
+        // Each mark belongs to whatever lies under its middle.
+        let at = ((i * 2 + 1).to_f64() / (marks * 2).to_f64() * whole.to_f64()).to_u64()
+        while row < rows.len() && at >= end {
+            row += 1
+            if row < rows.len() { end += rows[row].size }
+        }
+        out.push(if row < rows.len() { if row == cursor && row >= 5 { TEXT } else { key_color(row) } }
+            else if at < whole - free { FAINT } else { TRACK })
+        i += 1
+    }
+    out
+}
+
+priv fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 || part == 0 { return "" }
+    let p = (part.to_f64() * 100.0 / whole.to_f64()).to_u64()
+    if p == 0 { "<1%" } else { "$p%" }
+}
+
+priv fn caption(l: Look) -> str {
+    if l.drive.total == 0 { return "" }
+    if !l.whole { return "${percent(l.total, l.drive.total)} of drive ${l.drive.name}" }
+    let used = l.drive.total - std.num.min(l.drive.free, l.drive.total)
+    let out = "${leech.core.size_text(used)} used, ${leech.core.size_text(l.drive.free)} free"
+    let dark = unread(l)
+    if dark * 100 > l.drive.total { out.push(", ${leech.core.size_text(dark)} not read") }
+    out
+}
+
+/// The names of the views in one line. Narrow windows keep the current one and what follows it.
+priv fn draw_views(mut g: terminal.Grid, y: u64, current: View) {
+    let (x, w) = content(g)
+    let need: u64 = 0
+    for v in views() { need += view_name(v).str_width() + 3 }
+    let at = x
+    let show = need <= w + 3
+    for v in views() {
+        if v == current { show = true }
+        if !show { continue }
+        let name = view_name(v)
+        if at + name.str_width() > x + w { break }
+        at = put(mut g, at, y, name.str_width(), name, ink(if v == current { TEXT } else { FAINT })) + 3
+    }
+}
+
+pub fn draw_analyze(mut g: terminal.Grid, l: Look, rows: Vec<leech.core.Found>, cursor: u64, mut top: u64) {
+    // Files with several names count once for Windows and more here, so a drive shows only Windows' numbers.
+    title(mut g, l.path, if l.whole && l.drive.total > 0 { "" } else { leech.core.size_text(l.total) })
+    let (x, w) = content(g)
+    let first: u64 = 4
+    let keyed = l.view == .Folders || l.view == .Kinds
+    if g.rows >= 18 {
+        let i: u64 = 0
+        for color in strip(w, l.parts, if keyed { cursor } else { std.u64.MAX }, unread(l), if l.whole { l.drive.free } else { 0 }) {
+            let _ = put(mut g, x + i, 3, 1, "▌", ink(color))
+            let _ = put(mut g, x + i, 4, 1, "▌", ink(color))
+            i += 1
+        }
+        let _ = put(mut g, x, 5, w, caption(l), ink(SOFT))
+        draw_views(mut g, 7, l.view)
+        first = 9
+    } else { draw_views(mut g, 2, l.view) }
+    let below: u64 = if keyed { 5 } else { 6 }
+    let room = if g.rows > first + below { g.rows - first - below } else { 1 }
+    if cursor < top { top = cursor }
+    if cursor >= top + room { top = cursor + 1 - room }
+    let i: u64 = 0
+    while i < room && top + i < rows.len() {
+        draw_found(mut g, first + i, l, rows, top + i, top + i == cursor, keyed, i == 0)
+        i += 1
+    }
+    if rows.len() == 0 { let _ = paragraph(mut g, x, first, w, l.empty, ink(SOFT)) }
+    if g.rows > 9 {
+        if !keyed { let _ = put_path(mut g, x, g.rows - 5, w, l.detail, ink(SOFT)) }
+        let _ = put_path(mut g, x, g.rows - 4, w, l.foot, ink(if l.asking == .Nothing { SOFT } else { BLOOD }))
+    }
+    match l.asking {
+        .Recycle => hints(mut g, [hint("enter", "move to the Recycle Bin"), hint("esc", "keep")]),
+        .Delete => hints(mut g, [hint("enter", "delete for good"), hint("esc", "keep")]),
+        .Nothing => match l.view {
+            .Folders => hints(mut g, [hint("tab", "view"), hint("space", "tick"), hint("enter", "open"), hint("←", "up"), hint("d", "recycle"), hint("x", "delete"), hint("o", "Explorer"), hint("esc", "back")]),
+            .Kinds => hints(mut g, [hint("tab", "view"), hint("enter", "biggest of this kind"), hint("esc", "folders")]),
+            .Tips => hints(mut g, [hint("tab", "view"), hint("enter", "open the Windows page"), hint("esc", "folders")]),
+            _ => hints(mut g, [hint("tab", "view"), hint("space", "tick"), hint("enter", "go to it"), hint("d", "recycle"), hint("x", "delete"), hint("o", "Explorer"), hint("esc", "folders")]),
+        },
+    }
+}
+
+priv fn draw_found(mut g: terminal.Grid, y: u64, l: Look, rows: Vec<leech.core.Found>, i: u64, on: bool, keyed: bool, top: bool) {
+    let r = rows[i]
+    let (x, w) = content(g)
+    let back = if on { ROW } else { BACK }
+    if on { fill(mut g, x - std.num.min(x, 1), y, w + 2, 1, back) }
+    if !r.fixed { let _ = put(mut g, x, y, 1, if r.ticked { "■" } else { "□" }, ink_on(if r.ticked { BLOOD } else { FAINT }, back)) }
+    // Copies of one file show their size once.
+    let again = l.view == .Copies && !top && i > 0 && rows[i - 1].twins == r.twins
+    let size = if l.view == .Grew { "+${leech.core.size_text(r.grew)}" } else if again || (l.view == .Tips && r.size == 0) { "" } else { leech.core.size_text(r.size) }
+    put_right(mut g, x + 11, y, size, ink_on(TEXT, back))
+    let side = if keyed { percent(r.size, l.total) } else if l.view == .Old { leech.core.age_text(r.written, l.now) } else { "" }
+    put_right(mut g, x + 17, y, side, ink_on(SOFT, back))
+    if keyed && r.size > 0 && i < 5 { let _ = put(mut g, x + 19, y, 1, "▌", ink_on(key_color(i), back)) }
+
+    let at = x + (if keyed || l.view == .Old { 21 } else { 14 })
+    let end = x + w
+    let right = end - std.num.min(end, r.note.str_width())
+    // The note gives way before the name does.
+    let noted = !r.note.is_empty() && right > at + 24
+    if noted { put_right(mut g, end, y, r.note, ink_on(if r.safe { SAFE } else { SOFT }, back)) }
+    let max = (if noted { right - 2 } else { end }) - std.num.min(at, if noted { right - 2 } else { end })
+    let name = r.name.clone()
+    if is_deep(l.view) {
+        let base = if l.path.ends_with("\\") { l.path.len() } else { l.path.len() + 1 }
+        name = if r.path.len() > base { r.path[base..].clone() } else { "In this folder itself" }
+    }
+    if r.dir && !r.fixed { name.push("\\") }
+    if r.link { name.push(" (link)") }
+    let _ = put_path(mut g, at, y, max, name, ink_on(if r.dir || r.ticked || !keyed || r.fixed { TEXT } else { SOFT }, back))
+}
+
+/// The question before `picked` goes. It names the thing, or counts them.
+pub fn question(rows: Vec<leech.core.Found>, picked: Vec<u64>, how: Asking) -> str {
+    let size: u64 = 0
+    for i in picked { size += rows[i].size }
+    let what = if picked.len() == 1 { rows[picked[0]].name.clone() } else { "${picked.len()} items" }
+    if how == .Delete { "Delete $what (${leech.core.size_text(size)}) for good? You can't restore ${if picked.len() == 1 { "it" } else { "them" }}." }
+    else { "Move $what (${leech.core.size_text(size)}) to the Recycle Bin?" }
+}
+
+/// The ticked rows, or the selected one when nothing is ticked.
+pub fn picked_rows(rows: Vec<leech.core.Found>, cursor: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].ticked { out.push(i) }
+        i += 1
+    }
+    if out.len() == 0 && cursor < rows.len() { out.push(cursor) }
+    out
+}
+
+/// Whether every other copy of this one is ticked already.
+pub fn is_last_copy(rows: Vec<leech.core.Found>, i: u64) -> bool {
+    if rows[i].twins == 0 { return false }
+    let k: u64 = 0
+    while k < rows.len() {
+        if k != i && rows[k].twins == rows[i].twins && !rows[k].ticked { return false }
+        k += 1
+    }
+    true
+}
+
+/// Why this row can't go, or `None` when it can.
+priv fn stays(app: App, view: View, rows: Vec<leech.core.Found>, i: u64) -> Option<str> {
+    let r = rows[i]
+    if r.fixed { return .Some("Pick something inside it.") }
+    if r.link { return .Some("${r.name} is a link, so it takes no space here.") }
+    if leech.core.refusal(app.places, r.path) is .Some(why) { return .Some("${r.name} stays: $why.") }
+    if view == .Copies && !r.ticked && is_last_copy(rows, i) { return .Some("One copy has to stay.") }
+    .None
+}
+
+priv fn drive_of(path: str) -> leech.core.Drive needs { leech.core.Win } {
+    for d in leech.core.drives() { if leech.core.is_within(path, "${d.name}\\") { return d.clone() } }
+    leech.core.Drive { name: "", total: 0, free: 0 }
+}
+
+/// What one scan and the user's place in it come to.
+priv struct Session {
+    root: str,
+    walk: leech.core.Walk,
+    /// Stopped before the end.
+    part: bool,
+    before: Option<leech.core.Snapshot>,
+    marks: leech.core.Marks,
+    node: u32,
+    view: View,
+    /// The kind of files Biggest shows, or `KINDS` for all.
+    kind: u64,
+    rows: Vec<leech.core.Found>,
+    parts: Vec<leech.core.Found>,
+    tips: Vec<leech.core.Tip>,
+    /// Duplicates stay found while moving around; -1 as `NO_PARENT` means not searched yet.
+    copies: Vec<leech.core.Found>,
+    copies_of: u32,
+    cursor: u64,
+    top: u64,
+}
+
+priv fn Session.dir(s: Session) -> str { s.walk.path_of(s.node) }
+
+/// Fills the rows for the current view. False when the user left the search for duplicates.
+priv fn Session.fill(mut s: Session, mut u: Ui, app: App) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks }
+{
+    if s.view == .Copies && s.copies_of != s.node {
+        let .Some(all) = find_copies(mut u, mut s, app) else { return false }
+        s.copies = all
+        s.copies_of = s.node
+    }
+    s.rows = match s.view {
+        .Folders => rows_of(s.walk, s.node),
+        .Biggest => leech.core.biggest(s.walk, s.node, s.kind),
+        .Grew => if s.before is .Some(b) { leech.core.grown(s.walk, s.node, b) } else { [] },
+        .Old => leech.core.old_and_big(s.walk, app.places, s.node, leech.core.now_ticks()),
+        .Copies => s.copies.clone(),
+        .Kinds => leech.core.by_kind(s.walk, s.node),
+        .Tips => [leech.core.Found { name: t.title.clone(), path: "", size: t.size, fixed: true } for t in s.tips],
+    }
+    s.parts = if s.view == .Kinds || s.view == .Folders { s.rows.clone() } else { rows_of(s.walk, s.node) }
+    if s.view != .Kinds && s.view != .Tips {
+        for r in mut s.rows {
+            if r.link { continue }
+            if s.marks.of(app.places, r.path, r.dir) is .Some(m) {
+                r.note = if m.safe { "safe, ${m.label}" } else { m.label.clone() }
+                r.safe = m.safe
+            } else if s.view == .Grew { r.note = "now ${leech.core.size_text(r.size)}" }
+        }
+    }
+    s.cursor = std.num.min(s.cursor, if s.rows.len() > 0 { s.rows.len() - 1 } else { 0 })
+    true
+}
+
+priv fn find_copies(mut u: Ui, mut s: Session, app: App) -> Option<Vec<leech.core.Found>>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks }
+{
+    let t = leech.core.Twins.start(s.walk, app.places, mut s.marks, s.node)
+    let drawn: u64 = 0
+    while t.step() {
+        let now = std.perf.now_ns()
+        if now - drawn < 60_000_000 { continue }
+        drawn = now
+        u.begin()
+        draw_working(mut u.screen.grid, "Duplicates", "Comparing files of the same size", if t.to_read > 0 { "${leech.core.size_text(t.read)} of ${leech.core.size_text(t.to_read)}" } else { "" }, t.read, t.to_read)
+        hints(mut u.screen.grid, [hint("esc", "stop")])
+        u.show()
+        let k = u.key(0)
+        if (k is .Escape) || (k is .Quit) { t.cancel(); return .None }
+    }
+    .Some(t.found.clone())
+}
+
+/// What to say when a view has nothing in it.
+priv fn nothing_here(s: Session, now: u64) -> str needs { leech.core.Win } {
+    match s.view {
+        .Folders => "This folder is empty.",
+        .Biggest => "No file here is bigger than 1 MB.",
+        .Grew => if s.part { "This needs a full scan, and this one was stopped early." }
+            else if s.before is .Some(b) { "Nothing here grew by 10 MB or more since ${leech.core.time_text(b.when)}." }
+            else { "This was the first scan of ${s.root}. Scan it again another day, and what grew shows up here." },
+        .Old => "Nothing here is over 1 GB and unchanged for a year.",
+        .Copies => "No duplicates here. Compared are videos, pictures, music, documents and archives over 1 MB, outside app folders and code projects.",
+        .Kinds => "This folder is empty.",
+        .Tips => "",
+    }
+}
+
+/// The line that explains the view, while nothing else needs that place.
+priv fn about_view(s: Session) -> str needs { leech.core.Win } {
+    // An empty view explains itself already.
+    if is_deep(s.view) && s.rows.len() == 0 { return "" }
+    match s.view {
+        .Biggest => if s.kind < leech.core.KINDS { "Only ${std.text.lower(leech.core.kind_name(s.kind))}." } else { "" },
+        .Grew => if s.before is .Some(b) { "Compared with the scan from ${leech.core.time_text(b.when)}." } else { "" },
+        .Old => "Over 1 GB and unchanged for a year. You may still use some of it, such as games.",
+        .Copies => "The same byte for byte. One copy of each always stays.",
+        .Tips => if s.cursor < s.tips.len() { s.tips[s.cursor].how.clone() } else { "" },
+        _ => if s.part { "Stopped early, so sizes are too low." }
+            else if s.walk.denied > 0 { "${leech.core.count_text(s.walk.denied, "folder", "folders")} could not be read without administrator rights." } else { "" },
+    }
+}
+
+pub fn analyze_command(mut u: Ui, app: App, start: Option<str>) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let root = ""
+    if start is .Some(s) { root = s.clone() }
+    else {
+        match pick_drive(mut u) {
+            .None => { return .Menu }
+            .Some(d) => { root = d }
+        }
+    }
+    let w = leech.core.Walk.detailed(1_048_576)
+    let _ = w.add_root(root)
+    let drawn: u64 = 0
+    let part = false
+    while w.step() {
+        let now = std.perf.now_ns()
+        if now - drawn < 60_000_000 { continue }
+        drawn = now
+        u.begin()
+        draw_working(mut u.screen.grid, "Analyze $root", "Reading folders", "${leech.core.grouped(w.seen_files)} files, ${leech.core.size_text(w.seen_bytes)}", 0, 0)
+        hints(mut u.screen.grid, [hint("enter", "stop and look at this"), hint("esc", "back")])
+        u.show()
+        let k = u.key(0)
+        if (k is .Escape) || (k is .Quit) { return .Menu }
+        if k is .Enter { part = true; break }
+    }
+    w.finish()
+
+    let now = leech.core.now_ticks()
+    let before: Option<leech.core.Snapshot> = .None
+    if !part {
+        before = leech.core.last_snapshot(app.places.own, root, now)
+        leech.core.save_snapshot(app.places.own, root, w, now)
+    }
+    let advice = leech.core.tips(w, app.places)
+    let s = Session {
+        root, walk: w, part, before, marks: leech.core.Marks.new(app.places), node: 0, view: .Folders, kind: leech.core.KINDS,
+        rows: [], parts: [], tips: advice, copies: [], copies_of: leech.core.NO_PARENT, cursor: 0, top: 0,
+    }
+    let _ = s.fill(mut u, app)
+    look_around(mut u, mut s, app, now)
+}
+
+/// Changes the view and starts at its top. Leaving a search for duplicates goes back to the folders.
+priv fn Session.go(mut s: Session, mut u: Ui, app: App, view: View, kind: u64)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks }
+{
+    s.view = view
+    s.kind = kind
+    s.cursor = 0
+    s.top = 0
+    if !s.fill(mut u, app) {
+        s.view = .Folders
+        let _ = s.fill(mut u, app)
+    }
+}
+
+/// Shows a folder with the cursor on one of its rows.
+priv fn Session.show_in(mut s: Session, mut u: Ui, app: App, node: u32, path: str)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks }
+{
+    s.node = node
+    s.go(mut u, app, .Folders, leech.core.KINDS)
+    let i: u64 = 0
+    while i < s.rows.len() {
+        if s.rows[i].path == path { s.cursor = i }
+        i += 1
+    }
+}
+
+priv fn look_around(mut u: Ui, mut s: Session, app: App, now: u64) -> Next
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    let foot = ""
+    let asking = Asking.Nothing
+    let drive = drive_of(s.root)
+    while true {
+        let dir = s.dir()
+        let detail = if s.view == .Tips { if s.cursor < s.tips.len() { s.tips[s.cursor].about.clone() } else { "" } }
+            else if is_deep(s.view) && s.cursor < s.rows.len() { s.rows[s.cursor].path.clone() } else { "" }
+        let look = Look {
+            path: dir.clone(), total: s.walk.nodes[s.node.to_u64()].size, drive: drive.clone(), whole: dir.len() == 3, view: s.view, parts: s.parts.clone(),
+            empty: nothing_here(s, now), now, detail, foot: if foot.is_empty() { about_view(s) } else { foot.clone() }, asking,
+        }
+        u.begin()
+        draw_analyze(mut u.screen.grid, look, s.rows, s.cursor, mut s.top)
+        u.show()
+        let k = u.key(60_000)
+        if k is .Quit { return .Exit }
+        if k is .None { continue }
+        foot = ""
+        if asking != .Nothing {
+            let how = asking
+            asking = .Nothing
+            if k is .Enter {
+                foot = remove_rows(mut u, mut s, app, how)
+                drive = drive_of(s.root)
+                let _ = s.fill(mut u, app)
+            }
+            continue
+        }
+        let last = if s.rows.len() > 0 { s.rows.len() - 1 } else { 0 }
+        let some = s.rows.len() > 0
+        match k {
+            .Up => { if s.cursor > 0 { s.cursor -= 1 } }
+            .Down => { s.cursor = std.num.min(s.cursor + 1, last) }
+            .PageUp => { s.cursor -= std.num.min(s.cursor, 10) }
+            .PageDown => { s.cursor = std.num.min(s.cursor + 10, last) }
+            .Home => { s.cursor = 0 }
+            .End => { s.cursor = last }
+            .Tab | .BackTab => {
+                let all = views()
+                let at: u64 = 0
+                while all[at] != s.view { at += 1 }
+                at = if k is .Tab { (at + 1) % all.len() } else { (at + all.len() - 1) % all.len() }
+                s.go(mut u, app, all[at], leech.core.KINDS)
+            }
+            .Enter | .Right => {
+                if some {
+                    let r = s.rows[s.cursor].clone()
+                    match s.view {
+                        .Folders => { if r.dir { s.node = r.node; s.go(mut u, app, .Folders, leech.core.KINDS) } }
+                        .Kinds => s.go(mut u, app, .Biggest, r.twins.to_u64() - 1),
+                        .Tips => {
+                            let page = s.tips[s.cursor].page.clone()
+                            if page.is_empty() { foot = "There is no page for this one. ${s.tips[s.cursor].how}" }
+                            else if app.dry { foot = "Preview: this would open $page" }
+                            else { leech.core.open_page(page) }
+                        }
+                        .Grew => { if r.dir { s.node = r.node; s.go(mut u, app, .Folders, leech.core.KINDS) } }
+                        _ => s.show_in(mut u, app, r.parent, r.path),
+                    }
+                }
+            }
+            .Left | .Backspace => {
+                let up = s.walk.nodes[s.node.to_u64()].parent
+                if s.view != .Folders { s.go(mut u, app, if s.kind < leech.core.KINDS { .Kinds } else { .Folders }, leech.core.KINDS) }
+                else if up != leech.core.NO_PARENT { s.show_in(mut u, app, up, dir) }
+            }
+            .Escape => {
+                if s.view == .Folders { return .Menu }
+                s.go(mut u, app, if s.kind < leech.core.KINDS { .Kinds } else { .Folders }, leech.core.KINDS)
+            }
+            .Char { code } => {
+                if code == 'q' { return .Menu }
+                else if code == 'j' { s.cursor = std.num.min(s.cursor + 1, last) }
+                else if code == 'k' { if s.cursor > 0 { s.cursor -= 1 } }
+                else if code >= '1' && code <= '7' { s.go(mut u, app, views()[(code - '1').to_u64()], leech.core.KINDS) }
+                else if code == 'o' { leech.core.open_page(if is_deep(s.view) && some { leech.core.parent_of(s.rows[s.cursor].path) } else { dir }) }
+                else if s.view == .Kinds || s.view == .Tips || !some { continue }
+                else if code == ' ' {
+                    if stays(app, s.view, s.rows, s.cursor) is .Some(why) { foot = why.clone() }
+                    else {
+                        s.rows[s.cursor].ticked = !s.rows[s.cursor].ticked
+                        s.cursor = std.num.min(s.cursor + 1, last)
+                    }
+                }
+                else if code == 'd' || code == 'x' {
+                    let how = if code == 'x' { Asking.Delete } else { Asking.Recycle }
+                    let picked = picked_rows(s.rows, s.cursor)
+                    if stays(app, s.view, s.rows, picked[0]) is .Some(why) { foot = why.clone() }
+                    else {
+                        foot = question(s.rows, picked, how)
+                        asking = how
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .Menu
+}
+
+/// Removes the picked rows and measures again whatever stayed. Answers what happened.
+priv fn remove_rows(mut u: Ui, mut s: Session, app: App, how: Asking) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win, std.tasks.Tasks, std.sys.Fs }
+{
+    if app.dry { return "Preview: nothing was removed." }
+    let done = leech.core.Removed {}
+    let nth: u64 = 0
+    let picked = picked_rows(s.rows, s.cursor)
+    // Ticked, so a copy that is about to go never counts as the one that stays.
+    for i in picked { s.rows[i].ticked = true }
+    for i in picked {
+        let r = s.rows[i].clone()
+        u.begin()
+        draw_working(mut u.screen.grid, "Analyze", if how == .Delete { "Deleting ${r.name}" } else { "Moving ${r.name} to the Recycle Bin" }, "${nth + 1} of ${picked.len()}", nth, picked.len())
+        u.show()
+        nth += 1
+        if s.view == .Copies && !leech.core.has_spare(r, s.rows) { done.kept += 1; continue }
+        let .Some(part) = leech.core.part_of(app.places, r.path, r.size) else { done.kept += 1; continue }
+        let one = if how == .Delete { leech.core.remove_part(app.places, part) } else { leech.core.recycle_part(app.places, part) }
+        if one.files > 0 { leech.core.log_removed(app.places.own, "analyze", if how == .Delete { "deleted" } else { "recycled" }, one.bytes, r.path) }
+        done.add(one)
+        s.walk.forget(r)
+    }
+    let left = [f.clone() for f in s.copies if leech.core.exists(f.path)]
+    s.copies = leech.core.only_twins(left)
+    let size = leech.core.size_text(done.bytes)
+    let kept = if done.kept > 0 { " ${leech.core.count_text(done.kept, "item", "items")} stayed: in use, changed, or protected." } else { "" }
+    if done.kept > 0 && done.files == 0 { return "Nothing was removed.$kept" }
+    if how == .Delete { "$size deleted.$kept" } else { "$size moved to the Recycle Bin.$kept" }
+}
+
+priv fn pick_drive(mut u: Ui) -> Option<str> needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, leech.core.Win } {
+    let all = leech.core.drives()
+    if all.len() == 0 { return .None }
+    let cursor: u64 = 0
+    while true {
+        u.begin()
+        draw_drives(mut u.screen.grid, all, cursor)
+        u.show()
+        match u.key(60_000) {
+            .Up => { if cursor > 0 { cursor -= 1 } }
+            .Down => { cursor = std.num.min(cursor + 1, all.len() - 1) }
+            .Enter | .Right => { return .Some("${all[cursor].name}\\") }
+            .Escape | .Quit => { return .None }
+            .Char { code } => { if code == 'q' { return .None } }
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn draw_drives(mut g: terminal.Grid, all: Vec<leech.core.Drive>, cursor: u64) {
+    title(mut g, "Analyze", "")
+    let (x, _w) = content(g)
+    let i: u64 = 0
+    while i < all.len() {
+        drive_line(mut g, 3 + i, all[i], i == cursor)
+        i += 1
+    }
+    let _ = x
+    hints(mut g, [hint("enter", "read this drive"), hint("esc", "back")])
+}
+
+/// One drive: name, how full, and what is free.
+pub fn drive_line(mut g: terminal.Grid, y: u64, d: leech.core.Drive, on: bool) {
+    let (x, w) = content(g)
+    let back = if on { ROW } else { BACK }
+    if on { fill(mut g, x - std.num.min(x, 1), y, w + 2, 1, back) }
+    let used = d.total - std.num.min(d.free, d.total)
+    let _ = put(mut g, x, y, 4, d.name, ink_on(TEXT, back))
+    // Red once less than a tenth is free.
+    let tight = d.free * 10 < d.total
+    let track = std.num.min(w / 2, 40)
+    bar(mut g, x + 5, y, track, used, d.total, if tight { BLOOD } else { SOFT }, back)
+    let _ = put(mut g, x + 7 + track, y, w - std.num.min(w, 7 + track), "${leech.core.size_text(d.free)} free of ${leech.core.size_text(d.total)}", ink_on(SOFT, back))
+}
