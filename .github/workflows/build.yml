@@ -49,6 +49,8 @@ jobs:
 
       - name: Try it
         run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD/build/leech.exe"))
+          if ($text -match 'VCRUNTIME140') { throw "leech.exe needs VCRUNTIME140.dll, which a fresh Windows does not have" }
           $version = "$(& build/leech.exe --version)".Trim()
           $version
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $version -ne "leech $($env:GITHUB_REF_NAME.TrimStart('v'))") { throw "The tag does not match the version in app/main.blood" }
@@ -60,7 +62,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item build/leech.exe dist/
           Get-Content "$env:BLOOD_HOME_DIR/LICENSE", "$env:BLOOD_HOME_DIR/THIRD-PARTY-NOTICES.md" | Set-Content dist/THIRD-PARTY-NOTICES.md
-          "$((Get-FileHash dist/leech.exe).Hash.ToLower())  leech.exe" | Set-Content dist/SHA256SUMS.txt
+          "$((Get-FileHash dist/leech.exe).Hash.ToLower())  leech.exe`n" | Set-Content -NoNewline dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
