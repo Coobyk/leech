@@ -39,7 +39,10 @@ jobs:
           "BLOOD_HOME_DIR=$($exe.Directory.Parent.FullName)" >> $env:GITHUB_ENV
 
       - name: Test
-        run: blood test
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test
 
       - name: Build
         run: ./build.ps1
